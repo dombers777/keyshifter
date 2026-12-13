@@ -1,0 +1,45 @@
+{
+  "name": "keyshifter",
+  "version": "0.1.0",
+  "description": "Connect Claude Code, Cursor and Codex to KeyShifter, the encrypted API key vault with automatic rate limit failover.",
+  "type": "module",
+  "bin": {
+    "keyshifter": "bin/keyshifter.js"
+  },
+  "files": [
+    "bin",
+    "lib"
+  ],
+  "scripts": {
+    "test": "node --test test/core.test.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "api-key-manager",
+    "api-keys",
+    "api-key-rotation",
+    "rate-limit",
+    "failover",
+    "mcp",
+    "mcp-server",
+    "claude-code",
+    "cursor",
+    "codex",
+    "openai",
+    "anthropic",
+    "ai-agents",
+    "secrets",
+    "cli"
+  ],
+  "homepage": "https://keyshifter.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dombers777/keyshifter.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dombers777/keyshifter/issues"
+  },
+  "license": "SEE LICENSE IN LICENSE"
+}

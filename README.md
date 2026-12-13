@@ -1,0 +1,180 @@
+# KeyShifter CLI
+
+**Give Claude Code, Cursor and Codex your API keys without pasting them, and keep working when a key hits its rate limit.**
+
+This is the free command-line tool for [KeyShifter](https://keyshifter.app/?utm_source=github&utm_medium=readme), an encrypted API key manager for developers who work with AI coding agents. One command connects your agents to the KeyShifter MCP server. From then on they set up projects with revocable tokens, and requests go through a proxy with automatic failover: when one key is rate limited or out of credit, the next key in the pool takes over.
+
+```sh
+npx github:dombers777/keyshifter setup
+```
+
+## The problem
+
+AI coding agents need API keys to build and test your projects. The usual ways to hand them over cause trouble:
+
+- **Keys leak.** A key pasted into a chat stays in the conversation history. The agent copies it into `.env` files, scripts and config, and from there it can end up in git, in logs or in another tool's context.
+- **Keys are hard to take back.** When a key has been in five projects and three agent sessions, the only safe fix is to rotate it at the provider and update everything that used it.
+- **Rate limits stop the agent.** When the key hits a 429 or runs out of credit halfway through a task, the agent stalls until you swap in another key by hand.
+
+KeyShifter keeps the real keys in an encrypted vault. Agents and apps get a KeyShifter token (`ks_…`) instead, which you can revoke on its own at any time. You can put several keys in a pool, and KeyShifter tries them in your order.
+
+## Quick start (about 30 seconds)
+
+1. Create a vault at [keyshifter.app](https://keyshifter.app/?utm_source=github&utm_medium=readme) and add your keys. You can paste them one at a time or drop in a `.env` file.
+2. Open [Connections](https://keyshifter.app/?utm_source=github&utm_medium=readme#/connections), pick your agent and click **Create token**. Copy the token. It is shown only once.
+3. Run the setup and paste the token when it asks:
+
+   ```sh
+   npx github:dombers777/keyshifter setup
+   ```
+
+Setup checks the token with keyshifter.app, finds the agents installed on your computer and connects the ones you pick. Then ask your agent something like "set this project up to use OpenAI". It calls `setup_project_env`, gets a project token and a proxy URL, and writes them to the project's `.env`. The raw key never appears in the chat or in your files.
+
+Requires Node.js 18 or later. The CLI has no dependencies.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `setup` | Asks for your token (hidden input), checks it, and connects Claude Code, Cursor and Codex. |
+| `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
+| `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
+| `--help`, `--version` | Show help or the version. |
+
+What `setup` does for each agent:
+
+- **Claude Code:** runs `claude mcp add` with user scope, so every Claude Code session on your computer can use KeyShifter. If `claude` is not on your PATH, it prints the command for you to run.
+- **Cursor:** adds a `keyshifter` entry to `~/.cursor/mcp.json`. Your other MCP servers stay as they are, and the old file is saved next to it as a backup first.
+- **Codex:** appends a `[mcp_servers.keyshifter]` table to `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), after a backup. Nothing else in the file changes, and it does nothing if a `keyshifter` entry is already there. Codex reads the token from the `KEYSHIFTER_TOKEN` environment variable, so setup shows you the line to add to your shell profile.
+
+`env` writes only the two lines to stdout, so you can append them straight to a file:
+
+```sh
+npx github:dombers777/keyshifter env openai >> .env
+```
+
+```sh
+OPENAI_API_KEY=ks_YOUR_TOKEN
+OPENAI_BASE_URL=https://keyshifter.app/p/openai/v1
+```
+
+Replace `ks_YOUR_TOKEN` with a token that can use that pool. The URL uses the pool's default name. If you renamed the pool, the Keys page in the dashboard shows its exact proxy URL.
+
+## What happens to a request
+
+Your code or agent sends its request to the pool's proxy URL, with the KeyShifter token where the API key would go. KeyShifter checks the token, adds the real key and forwards the request to the provider. Streaming responses work as usual.
+
+```mermaid
+sequenceDiagram
+    participant App as Your code or agent
+    participant KS as KeyShifter proxy
+    participant P as Provider (OpenAI, Anthropic, ...)
+    App->>KS: Request with ks_ token
+    KS->>KS: Check token, pick key 1
+    KS->>P: Same request with key 1
+    P-->>KS: 429 rate limited
+    KS->>KS: Rest key 1, move to key 2
+    KS->>P: Same request with key 2
+    P-->>KS: 200 OK
+    KS-->>App: Response
+```
+
+KeyShifter moves to the next key when the provider says a key is rate limited (429), out of credit (402 or "insufficient quota") or invalid (401). It rests that key for a while and retries the same request with the next one. You can also give each key a daily request limit or a monthly token limit. Every shift is logged on the Activity page with the reason.
+
+## Security overview
+
+- **Encrypted on your device.** Your API keys are encrypted in your browser, with a key derived from your master password, before they are uploaded. The server stores only ciphertext.
+- **Face ID, Touch ID or Windows Hello.** Unlock with a passkey on your phone or computer. Its secure hardware unwraps your vault key, so the master password is only the fallback.
+- **Your master password stays with you.** It is never sent to the server, and nobody can reset it for you, KeyShifter included. You get a recovery key when you sign up.
+- **Agents get revocable tokens.** Over MCP, an agent can list your pools, create a project token, read usage and ask for a Cloudflare secret sync that you approve. None of these tools return a raw key. A `reveal_active_key` tool exists for programs that cannot use a proxy, and it is off unless you switch it on for a connection.
+- **What the proxy sees.** While it forwards a request, the server holds that key in memory, as any API proxy must. Plaintext keys are never written to disk.
+- **One place to revoke.** Revoke a connection or project token on the Connections page and it stops working immediately. Your provider keys and your other projects are unaffected.
+
+More detail: [How KeyShifter protects your API keys](https://keyshifter.app/security/?utm_source=github&utm_medium=readme).
+
+What this CLI does with your token:
+
+- It sends the token only to `https://keyshifter.app`, and refuses redirects.
+- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files).
+- It never prints the full token. It shows the short form `ks_123456…`, like the dashboard does.
+- It has no telemetry and makes no other network calls.
+
+## Supported agents and providers
+
+**Agents set up by this CLI:** Claude Code, Cursor, Codex.
+
+**Other MCP clients:** any client that can connect to a remote MCP server over HTTP with an `Authorization` header can use the same server, `https://keyshifter.app/mcp`, with your token.
+
+**Providers:** OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, xAI, DeepSeek, Together AI, ElevenLabs and Replicate, plus any other HTTP API you add yourself in the dashboard.
+
+## FAQ
+
+### Does the agent ever see my API key?
+
+No. It works with KeyShifter tokens only, unless you switch on `reveal_active_key` for that connection.
+
+### What if a token leaks?
+
+Revoke it on the Connections page. It stops working immediately. Your provider key stays valid, so you don't have to rotate it or touch your other projects.
+
+### Can Claude Code itself run on my Anthropic keys, with failover?
+
+Yes. Point Claude Code at your Anthropic pool:
+
+```sh
+export ANTHROPIC_BASE_URL=https://keyshifter.app/p/anthropic
+export ANTHROPIC_AUTH_TOKEN=<your KeyShifter token>
+claude
+```
+
+When one Anthropic key hits a limit, Claude Code keeps going on the next.
+
+### Can Codex run on my OpenAI keys?
+
+Yes. Add this to `~/.codex/config.toml`. It uses the same `KEYSHIFTER_TOKEN`:
+
+```toml
+model_provider = "keyshifter"
+
+[model_providers.keyshifter]
+name = "KeyShifter"
+base_url = "https://keyshifter.app/p/openai/v1"
+env_key = "KEYSHIFTER_TOKEN"
+wire_api = "responses"
+```
+
+### Do I have to change my code?
+
+Usually not. Most SDKs read a base URL from the environment, such as `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL`. Set it to the pool's proxy URL and use the token as the API key.
+
+### What happens when every key in a pool is resting?
+
+KeyShifter answers with a 429 and a `retry-after` header that says when the first key is available again. If every key it tried failed, you get the provider's last error, so your SDK's error handling still works.
+
+### How do I see which key served a request?
+
+Each response served by one of your keys has an `x-keyshifter-key` header with the key's position in the pool, and `x-keyshifter-attempts` with how many keys were tried. The Activity page shows every shift between keys.
+
+### Does it help with API key rotation?
+
+Yes. Projects and agents hold KeyShifter tokens, not provider keys. When you rotate a key at the provider, update it once in KeyShifter and every project uses the new key.
+
+### Can I use more than one key from the same provider?
+
+Yes, that is what pools are for. Backup keys are there for reliability. Follow each provider's terms on how many accounts and keys you may use.
+
+### Can I set the CLI to a different server?
+
+No. The CLI only talks to `https://keyshifter.app`, so your token cannot be sent anywhere else by accident.
+
+## Links
+
+- [KeyShifter](https://keyshifter.app/?utm_source=github&utm_medium=readme)
+- [How it works](https://keyshifter.app/how-it-works/?utm_source=github&utm_medium=readme)
+- [KeyShifter for Claude Code, Codex and Cursor](https://keyshifter.app/ai-coding-agents/?utm_source=github&utm_medium=readme)
+- [Security](https://keyshifter.app/security/?utm_source=github&utm_medium=readme)
+- [Report a vulnerability](SECURITY.md)
+
+## License
+
+[PolyForm Shield 1.0.0](LICENSE). You can use this tool for free for any purpose except building a product that competes with KeyShifter.
