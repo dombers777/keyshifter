@@ -177,4 +177,4 @@ No. The CLI only talks to `https://keyshifter.app`, so your token cannot be sent
 
 ## License
 
-[PolyForm Shield 1.0.0](LICENSE). You can use this tool for free for any purpose except building a product that competes with KeyShifter.
+[Apache License 2.0](LICENSE). This CLI is open source. The hosted KeyShifter service at keyshifter.app is not part of this repository, and the KeyShifter name and logo are not covered by the license.
