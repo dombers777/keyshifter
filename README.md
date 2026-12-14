@@ -39,6 +39,7 @@ Requires Node.js 18 or later. The CLI has no dependencies.
 | `setup` | Asks for your token (hidden input), checks it, and connects Claude Code, Cursor and Codex. |
 | `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
 | `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
+| `scan [dir]` | Finds API keys in plain text in `.env` files, shell history and agent configs, and tells you how to move them into KeyShifter. Read-only. |
 | `--help`, `--version` | Show help or the version. |
 
 What `setup` does for each agent:
@@ -59,6 +60,47 @@ OPENAI_BASE_URL=https://keyshifter.app/p/openai/v1
 ```
 
 Replace `ks_YOUR_TOKEN` with a token that can use that pool. The URL uses the pool's default name. If you renamed the pool, the Keys page in the dashboard shows its exact proxy URL.
+
+## Find API keys in plain text: `scan`
+
+`scan` looks for API keys lying around on your computer and tells you how to move them into KeyShifter.
+
+```sh
+npx github:dombers777/keyshifter scan            # this folder, your shell history and agent configs
+npx github:dombers777/keyshifter scan ~/code     # another folder
+npx github:dombers777/keyshifter scan --no-home  # only this folder
+```
+
+What it checks:
+
+- **`.env` files** in the folder and its subfolders: `.env`, `.env.*`, `.envrc` and `*.env`. It skips `node_modules`, `.git`, build output (`dist`, `build`, `.next` and others), virtualenvs and `vendor`. It goes 8 levels deep, looks at 100,000 files and folders at most, and skips binary files and files over 1 MB.
+- **Project agent configs:** `.mcp.json`, `.claude/settings*.json` and `.cursor/mcp.json`.
+- **Unless you pass `--no-home`:** your shell history (zsh, bash, fish and PowerShell) and the agent configs in your home folder: `~/.claude.json`, `~/.claude/settings*.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml` and the Claude Desktop config.
+
+How it finds keys:
+
+- **By prefix:** OpenAI (`sk-proj-`), Anthropic (`sk-ant-`), Google (`AIza`), Groq (`gsk_`), xAI (`xai-`), OpenRouter (`sk-or-v1-`), Hugging Face (`hf_`), Replicate (`r8_`) and Perplexity (`pplx-`), plus GitHub tokens, AWS access keys and Stripe live keys. Classic `sk-` keys are labelled "OpenAI-style", because DeepSeek and other providers use the same format.
+- **By variable name:** keys without a prefix, such as Mistral, ElevenLabs, Together AI and Cohere keys, are found when the variable name says what they are (`MISTRAL_API_KEY=…`). This only happens in `.env` files.
+- **Ignored:** placeholders such as `sk-xxxx`, `your-key-here` or `<api-key>`, and KeyShifter `ks_` tokens.
+
+The output is grouped by file:
+
+```text
+Found 2 API keys in 2 files. Checked 6 files in ~/code/app, shell history and agent configs.
+
+~/code/app/.env  (committed to git: rotate these keys)
+  ~/code/app/.env:3  OpenAI  sk-proj-…a1B2  OPENAI_API_KEY
+
+~/.zsh_history  (shell history)
+  ~/.zsh_history:812  Anthropic  sk-ant-…9xQ2  ANTHROPIC_API_KEY
+```
+
+After the list it prints the next steps: rotate keys from files that are committed to git, import the keys on the [Keys page](https://keyshifter.app/?utm_source=github&utm_medium=readme#/keys) with **Import .env** (they are encrypted in your browser before upload), replace the raw lines with the output of `env <provider>`, and delete keys from your shell history and rotate them.
+
+- **Keys stay masked.** The output shows a key's prefix and its last 4 characters at most, never the whole key. `--json` prints the same masked findings as JSON.
+- **Git status.** For a file in a git repository, it says whether the file is committed (or was, and is still in the history), gitignored or not gitignored.
+- **Read-only and offline.** It only reads files. It never changes them and makes no network calls.
+- **Exit codes:** 0 when it finds no keys, 1 when it finds some, 2 on an error. That makes it usable in CI or as a pre-commit check. Keys in gitignored files count too, so the check passes once your `.env` files hold only `ks_` tokens.
 
 ## What happens to a request
 

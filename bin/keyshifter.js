@@ -3,12 +3,13 @@
 // The token is only ever sent to keyshifter.app and only written to the agent configs the user picks.
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import {
-  CODEX_BLOCK, CODEX_EXPORT, DASHBOARD, MCP_URL, PROVIDERS, SITE, addCodexBlock, claudeArgs, claudeCommand,
-  cleanToken, cursorSnippet, envLines, findProvider, hasCodexEntry, isToken, mask, mergeCursorConfig, redact,
+  CODEX_BLOCK, CODEX_EXPORT, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, addCodexBlock, claudeArgs,
+  claudeCommand, cleanToken, cursorSnippet, envLines, fileKind, findProvider, hasCodexEntry, isToken, mask,
+  mergeCursorConfig, redact, redactKeys, scanText,
 } from '../lib/core.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
@@ -16,7 +17,7 @@ const RUN = 'npx github:dombers777/keyshifter';
 const HOME = homedir();
 const CURSOR_FILE = path.join(HOME, '.cursor', 'mcp.json');
 const CODEX_FILE = path.join(process.env.CODEX_HOME || path.join(HOME, '.codex'), 'config.toml');
-const tilde = (p) => (p.startsWith(HOME) ? '~' + p.slice(HOME.length) : p);
+const tilde = (p) => (p === HOME || p.startsWith(HOME + path.sep) ? '~' + p.slice(HOME.length) : p);
 const say = (s = '') => process.stdout.write(s + '\n');
 const indent = (s) => s.replace(/^/gm, '    ');
 
@@ -28,11 +29,17 @@ Commands:
   setup             Connect Claude Code, Cursor and Codex to the KeyShifter MCP server
   env [provider]    Print the .env lines that send a provider's SDK through the KeyShifter proxy
   doctor            Check your access token against keyshifter.app
+  scan [dir]        Find API keys in plain text: .env files under dir (default: this folder),
+                    shell history and agent configs. Prints masked keys and how to move them.
+      --no-home     Only scan dir, not your shell history and home folder agent configs
+      --json        Print the masked findings as JSON
   --help, -h        Show this help
   --version, -v     Show the version
 
 You need an access token (ks_…). Create one in the dashboard: ${DASHBOARD}
-doctor reads the token from KEYSHIFTER_TOKEN if it is set, otherwise it asks for it.`;
+doctor reads the token from KEYSHIFTER_TOKEN if it is set, otherwise it asks for it.
+scan only reads files and makes no network calls. It exits with 0 when it finds no keys, 1 when it
+finds some (so it works as a pre-commit or CI check) and 2 on an error.`;
 
 // ---------- Terminal input ----------
 /** Reads one line in raw mode. Hidden input echoes * so the token never appears on screen. */
@@ -285,6 +292,209 @@ async function doctor() {
   return 0;
 }
 
+// ---------- scan ----------
+const MAX_DEPTH = 8; // folder levels below the scanned folder
+const MAX_ENTRIES = 100_000; // files and folders looked at, so even a scan of a huge tree ends quickly
+const MAX_ENV_BYTES = 1 << 20; // .env files are a few KB; one this big is something else
+const MAX_OTHER_BYTES = 64 << 20; // shell history and ~/.claude.json can be large
+const show = (p) => redactKeys(tilde(p)).replace(/[\x00-\x1f\x7f]/g, '?'); // a file name must not send terminal escapes
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/** Shell history and agent configs outside the project. Missing files are skipped later. */
+function homeFiles() {
+  const data = process.env.XDG_DATA_HOME || path.join(HOME, '.local', 'share');
+  const appData = process.env.APPDATA;
+  const claudeDir = path.join(HOME, '.claude');
+  let settings = [];
+  try { settings = readdirSync(claudeDir).filter((n) => fileKind(n, '.claude')).map((n) => path.join(claudeDir, n)); } catch {}
+  const configs = [
+    path.join(HOME, '.claude.json'), ...settings, CURSOR_FILE, CODEX_FILE,
+    path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json'),
+    path.join(HOME, '.config', 'Claude', 'claude_desktop_config.json'),
+    appData && path.join(appData, 'Claude', 'claude_desktop_config.json'),
+  ];
+  const histories = [
+    ['zsh', path.join(HOME, '.zsh_history')],
+    ['bash', path.join(HOME, '.bash_history')],
+    ['fish', path.join(data, 'fish', 'fish_history')],
+    ['powershell', path.join(data, 'powershell', 'PSReadLine', 'ConsoleHost_history.txt')],
+    ['powershell', appData && path.join(appData, 'Microsoft', 'Windows', 'PowerShell', 'PSReadLine', 'ConsoleHost_history.txt')],
+  ];
+  return [
+    ...configs.filter(Boolean).map((p) => ({ path: p, kind: 'config' })),
+    ...histories.filter(([, p]) => p).map(([shell, p]) => ({ path: p, kind: 'history', shell })),
+  ];
+}
+
+/** Breadth-first, so shallow files are checked first when a limit is hit. Symlinked folders are not followed. */
+function walk(root, warnings) {
+  const found = [];
+  const queue = [[root, 0]];
+  let entries = 0;
+  let deep = false;
+  for (let i = 0; i < queue.length; i++) {
+    const [dir, depth] = queue[i];
+    let list;
+    try { list = readdirSync(dir, { withFileTypes: true }); } catch { continue; } // a folder we may not read
+    list.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const d of list) {
+      if (++entries > MAX_ENTRIES) {
+        warnings.push(`Stopped after ${MAX_ENTRIES.toLocaleString('en')} files and folders. Scan a smaller folder to check the rest.`);
+        return found;
+      }
+      const p = path.join(dir, d.name);
+      if (d.isDirectory()) {
+        if (SKIP_DIRS.has(d.name) || existsSync(path.join(p, 'pyvenv.cfg'))) continue; // pyvenv.cfg: a Python virtualenv
+        if (depth < MAX_DEPTH) queue.push([p, depth + 1]);
+        else deep = true;
+      } else {
+        const kind = fileKind(d.name, path.basename(dir));
+        if (kind) found.push({ path: p, kind });
+      }
+    }
+  }
+  if (deep) warnings.push(`Folders more than ${MAX_DEPTH} levels below ${show(root)} were not checked.`);
+  return found;
+}
+
+/** { text } or { skip: reason }, or null when the file does not exist. */
+function readText(file, max) {
+  let st;
+  try { st = statSync(file); } catch { return null; }
+  if (!st.isFile()) return null;
+  if (st.size > max) return { skip: `larger than ${max >> 20} MB` };
+  try {
+    const text = readFileSync(file, 'utf8');
+    return text.includes('\0') ? { skip: 'binary file' } : { text };
+  } catch (e) {
+    return { skip: e?.code ?? 'could not read it' };
+  }
+}
+
+// Set inside git hooks. They point at the hook's repo and give wrong answers for a nested repo in the scanned folder.
+const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE)$/.test(k)));
+
+/** 'committed', 'in-history' (no longer tracked, still in past commits), 'ignored', 'not-ignored', or null outside a repo. */
+function gitStatus(file) {
+  // core.fsmonitor=false: a repo's own config must not get to run a program because we looked at it.
+  const git = (...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', path.dirname(file), ...args, '--', path.basename(file)],
+    { encoding: 'utf8', env: GIT_ENV, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const tracked = git('ls-files', '--error-unmatch');
+  if (tracked.error || tracked.status === null || tracked.status > 1) return null; // no git, timed out, or not a repo
+  if (tracked.status === 0) return 'committed';
+  if (git('log', '--all', '-1', '--format=%h').stdout?.trim()) return 'in-history';
+  return git('check-ignore', '-q').status === 0 ? 'ignored' : 'not-ignored';
+}
+
+const GIT_LABEL = { committed: 'committed to git: rotate these keys', 'in-history': 'in git history: rotate these keys', ignored: 'gitignored', 'not-ignored': 'not gitignored' };
+const KIND_LABEL = { history: 'shell history', config: 'agent config' };
+
+/** Word-wraps a paragraph to 100 columns, with `pad` in front of every line after the first. */
+function wrap(text, pad) {
+  const lines = [''];
+  for (const word of text.split(' ')) {
+    if (lines.at(-1) && pad.length + lines.at(-1).length + word.length >= 100) lines.push('');
+    lines[lines.length - 1] += (lines.at(-1) ? ' ' : '') + word;
+  }
+  return lines.join(`\n${pad}`);
+}
+
+function nextSteps(files) {
+  const all = files.flatMap((f) => f.findings);
+  const presets = [...new Set(all.map((x) => x.env).filter(Boolean))];
+  const noPreset = [...new Set(all.filter((x) => !x.env).map((x) => x.provider))];
+  const shells = new Set(files.filter((f) => f.kind === 'history').map((f) => f.shell));
+  const unignored = files.filter((f) => f.kind === 'env' && f.git === 'not-ignored');
+  const steps = [];
+  if (files.some((f) => f.git === 'committed' || f.git === 'in-history')) {
+    steps.push(['Rotate the keys in files marked "committed to git" or "in git history". Anyone with a copy of the repository can read them, and deleting the file now does not remove it from past commits. Create a new key at the provider, delete the old one, and import the new key in the next step.']);
+  }
+  steps.push([`Move the keys into KeyShifter. Open ${KEYS_PAGE}, click "Import .env" and paste the KEY=value lines, or drop in the .env file. Check the list and click "Encrypt and import". The keys are encrypted in your browser before anything is uploaded. Keys it does not recognize start unticked: pick "Other (storage only)" for them to keep them anyway.`]);
+  steps.push([
+    ...(presets.length ? [
+      'Replace each raw key with a KeyShifter token and proxy URL. These print the lines to use:',
+      ...presets.map((id) => `$ ${RUN} env ${id}`),
+      `Put the two lines where the raw key was, and replace ks_YOUR_TOKEN with a token from ${DASHBOARD}. In an agent config, set the same two values in that server's env.`,
+    ] : ['Delete the raw keys from these files once they are in KeyShifter.']),
+    all.some((x) => x.provider === 'OpenAI-style') && '"OpenAI-style" keys (sk-…) can also belong to DeepSeek or another provider that uses the same format. Run env without a provider to see the list.',
+    noPreset.length && `There is no proxy preset for ${noPreset.join(', ')}. KeyShifter can still store those keys, and you can add any other HTTP API as a custom pool on the Keys page.`,
+  ]);
+  if (shells.size) {
+    steps.push([
+      'Delete the keys from your shell history, then rotate them at the provider: history files get copied into backups and synced dotfiles, so treat these keys as leaked.',
+      (shells.has('zsh') || shells.has('bash')) && 'zsh and bash: close your other terminal windows first, because a running shell can write the old lines back. Open the history file in a text editor, delete the lines listed above and save. Then leave this terminal with "unset HISTFILE; exit" so it does not save its history either, and open a new one.',
+      shells.has('fish') && 'fish: run "history delete --contains <prefix>" with the start of the key shown above, for example sk-proj-, and pick the lines to delete.',
+      shells.has('powershell') && 'PowerShell: close your other PowerShell windows, delete the lines in the history file listed above, save, and start a new session.',
+    ]);
+  }
+  if (unignored.length) {
+    steps.push([`Add ${unignored.map((f) => show(f.path)).join(', ')} to .gitignore, so ${unignored.length === 1 ? 'it is' : 'they are'} never committed.`]);
+  }
+  say('\nNext steps');
+  steps.forEach((parts, i) => {
+    say();
+    parts.filter(Boolean).forEach((p, j) => say(p.startsWith('$ ') ? `      ${p.slice(2)}` : `${j ? '   ' : `${i + 1}. `}${wrap(p, '   ')}`));
+  });
+}
+
+function scan(args) {
+  try {
+    let dir = null;
+    const flags = new Set();
+    for (const a of args) {
+      if (a === '--no-home' || a === '--json') flags.add(a);
+      else if (a === '--help' || a === '-h') { say(HELP); return 0; }
+      else if (a.startsWith('-')) throw new Error(`Unknown option${/^--?[a-z-]{1,20}$/.test(a) ? ` "${a}"` : ''}. scan takes a folder, --no-home and --json.`);
+      else if (dir === null) dir = a;
+      else throw new Error('scan takes one folder.');
+    }
+    const root = path.resolve(dir ?? '.');
+    let st;
+    try { st = statSync(root); } catch { throw new Error(`No such folder: ${show(root)}`); }
+    if (!st.isDirectory()) throw new Error(`Not a folder: ${show(root)}`);
+
+    const warnings = [];
+    const seen = new Set();
+    const files = [];
+    let checked = 0;
+    for (const f of [...walk(root, warnings), ...(flags.has('--no-home') ? [] : homeFiles())]) {
+      if (seen.has(f.path)) continue; // scanning ~ finds ~/.claude/settings.json twice
+      seen.add(f.path);
+      const r = readText(f.path, f.kind === 'env' ? MAX_ENV_BYTES : MAX_OTHER_BYTES);
+      if (!r) continue;
+      if (r.skip) { warnings.push(`Skipped ${show(f.path)}: ${r.skip}.`); continue; }
+      checked++;
+      const findings = scanText(r.text, { env: f.kind === 'env' });
+      if (findings.length) files.push({ ...f, git: gitStatus(f.path), findings });
+    }
+
+    if (flags.has('--json')) {
+      const findings = files.flatMap((f) => f.findings.map(({ env, ...x }) => ({ file: f.path, ...x, source: f.kind, git: f.git })));
+      say(JSON.stringify({ dir: root, filesChecked: checked, findings, warnings }, null, 2));
+      return findings.length ? 1 : 0;
+    }
+    const total = files.reduce((n, f) => n + f.findings.length, 0);
+    const where = `${show(root)}${flags.has('--no-home') ? '' : ', shell history and agent configs'}`;
+    say(total
+      ? `Found ${plural(total, 'API key')} in ${plural(files.length, 'file')}. Checked ${plural(checked, 'file')} in ${where}.`
+      : `No API keys found. Checked ${plural(checked, 'file')} in ${where}.`);
+    for (const w of warnings) say(`Note: ${w}`);
+    if (!total) return 0;
+    for (const f of files) {
+      const label = [KIND_LABEL[f.kind], GIT_LABEL[f.git]].filter(Boolean).join(', ');
+      say(`\n${show(f.path)}${label ? `  (${label})` : ''}`);
+      const rows = f.findings.map((x) => [`${show(f.path)}:${x.line}`, x.provider, x.masked, x.name ?? '']);
+      const width = [0, 1, 2].map((c) => Math.max(...rows.map((r) => r[c].length)));
+      for (const r of rows) say(`  ${r.map((c, i) => (i < 3 ? c.padEnd(width[i]) : c)).join('  ')}`.trimEnd());
+    }
+    nextSteps(files);
+    return 1;
+  } catch (e) {
+    process.stderr.write(`${redactKeys(e?.message ?? e)}\n`);
+    return 2;
+  }
+}
+
 async function main([cmd, ...rest]) {
   switch (cmd) {
     case undefined: case 'help': case '--help': case '-h': say(HELP); return 0;
@@ -292,6 +502,7 @@ async function main([cmd, ...rest]) {
     case 'setup': return setup();
     case 'env': return env(rest[0]);
     case 'doctor': return doctor();
+    case 'scan': return scan(rest);
     default:
       process.stderr.write(`Unknown command "${cmd}". Run "${RUN} --help" to see the commands.\n`);
       return 1;
