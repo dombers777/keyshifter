@@ -18,4 +18,4 @@ Please give us a reasonable amount of time to fix the problem before you disclos
 
 ## Scope
 
-This repository holds only the command-line tool. It runs on your computer, talks only to `https://keyshifter.app`, and writes the agent configs you pick during `setup`. Reports about how it handles tokens, how it edits `~/.cursor/mcp.json` and `~/.codex/config.toml`, or how it calls other programs are all welcome.
+This repository holds only the command-line tool. It runs on your computer, talks only to `https://keyshifter.app`, and writes the agent configs you pick during `setup`. `scan` only reads files and makes no network calls. Reports about how it handles tokens, how it edits `~/.cursor/mcp.json` and `~/.codex/config.toml`, how it calls other programs, or a way to make `scan` print more of a key than its masked form are all welcome.
