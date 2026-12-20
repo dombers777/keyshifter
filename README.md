@@ -141,6 +141,38 @@ What this CLI does with your token:
 - It never prints the full token. It shows the short form `ks_123456…`, like the dashboard does.
 - It has no telemetry and makes no other network calls.
 
+## MCP server
+
+KeyShifter is a hosted, remote MCP server. There is nothing to install or run locally.
+
+- **URL:** `https://keyshifter.app/mcp`
+- **Transport:** Streamable HTTP
+- **Auth:** `Authorization: Bearer ks_…`, a token you create under Connections in the dashboard. You can revoke it at any time.
+
+To add it to any MCP client by hand:
+
+```json
+{
+  "mcpServers": {
+    "keyshifter": {
+      "type": "http",
+      "url": "https://keyshifter.app/mcp",
+      "headers": { "Authorization": "Bearer ks_YOUR_TOKEN" }
+    }
+  }
+}
+```
+
+| Tool | What it does |
+| --- | --- |
+| `list_key_pools` | Lists the key pools the connection can use: provider, proxy URL, the active key and the health of each backup key. No secret values. |
+| `setup_project_env` | Creates a revocable project token for one pool and returns the `.env` lines and an SDK snippet. |
+| `get_usage` | Today's usage per key and recent failovers (rate limits, exhausted keys) for one pool or all pools. |
+| `list_sync_targets` | Lists the Cloudflare Workers a pool is synced into, and the secret names it writes. |
+| `get_sync_status` | Shows whether each Worker secret is set and in sync, and the last push. |
+| `request_secret_sync` | Asks you to approve pushing a pool into a Worker's secrets. Nothing is pushed until you click Approve in the dashboard. |
+| `reveal_active_key` | Returns the raw active key, for tools that cannot use the proxy. Off unless you switch it on for a connection. |
+
 ## Supported agents and providers
 
 **Agents set up by this CLI:** Claude Code, Cursor, Codex.
