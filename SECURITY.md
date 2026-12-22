@@ -4,7 +4,7 @@
 
 Please report security problems privately. Do not open a public issue.
 
-Open a private security advisory on this repository: go to the **Security** tab and click **Report a vulnerability**. You can use the same channel for problems in this CLI and in the hosted service at keyshifter.app.
+Email **support@keyshifter.app**. Use it for problems in this CLI and in the hosted service at keyshifter.app.
 
 A useful report says:
 
