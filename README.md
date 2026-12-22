@@ -148,6 +148,7 @@ KeyShifter is a hosted, remote MCP server. There is nothing to install or run lo
 - **URL:** `https://keyshifter.app/mcp`
 - **Transport:** Streamable HTTP
 - **Auth:** `Authorization: Bearer ks_…`, a token you create under Connections in the dashboard. You can revoke it at any time.
+- **Listed in:** the [official MCP Registry](https://registry.modelcontextprotocol.io/v0/servers?search=app.keyshifter) as `app.keyshifter/keyshifter`, and on [Glama](https://glama.ai/mcp/connectors/app.keyshifter/keyshifter).
 
 To add it to any MCP client by hand:
 
