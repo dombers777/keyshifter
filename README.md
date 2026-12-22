@@ -1,5 +1,7 @@
 # KeyShifter CLI
 
+[![Tests](https://github.com/dombers777/keyshifter/actions/workflows/test.yml/badge.svg)](https://github.com/dombers777/keyshifter/actions/workflows/test.yml)
+
 **Give Claude Code, Cursor and Codex your API keys without pasting them, and keep working when a key hits its rate limit.**
 
 This is the free command-line tool for [KeyShifter](https://keyshifter.app/?utm_source=github&utm_medium=readme), an encrypted API key manager for developers who work with AI coding agents. One command connects your agents to the KeyShifter MCP server. From then on they set up projects with revocable tokens, and requests go through a proxy with automatic failover: when one key is rate limited or out of credit, the next key in the pool takes over.
