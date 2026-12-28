@@ -39,7 +39,10 @@ before(async () => {
       const t = req.headers.authorization?.replace('Bearer ', ''), ok = !revoked.includes(t);
       if (ok && req.url === '/api/agent-usage') sent.push({ t, ...JSON.parse(body) });
       res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(ok ? { ok: true, result: { tools: [{ name: 'list_key_pools' }] } } : { error: 'no' }));
+      const pools = [{ pool: 'openai', name: 'OpenAI', proxy_base_url: `http://${req.headers.host}/p/openai/v1`, env: { key: 'OPENAI_API_KEY', base_url: 'OPENAI_BASE_URL' } }];
+      const call = ok && req.url === '/mcp' && JSON.parse(body).method === 'tools/call';
+      res.end(JSON.stringify(call ? { result: { content: [{ type: 'text', text: JSON.stringify({ pools }) }] } }
+        : ok ? { ok: true, result: { tools: [{ name: 'list_key_pools' }] } } : { error: 'no' }));
     });
   });
   await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
@@ -139,4 +142,18 @@ test('the background job starts Node by its link, which stays when Node is upgra
     const node = folder === 'homebrew' ? path.join(first, 'node') : process.execPath; // fnm makes its link for one terminal window
     assert.ok(read('Library', 'LaunchAgents', 'app.keyshifter.usage.plist').includes(`<array><string>${node}</string>`), folder);
   }
+});
+
+test('run starts a program with the pools of the connected tool, and ends the way it does', { skip }, async () => {
+  const show = 'echo "$OPENAI_API_KEY $OPENAI_BASE_URL $1"; exit 7';
+  revoked = [];
+  const saved = /ks_[\w-]{60}/.exec(read('.codex', 'config.toml'))[0]; // an earlier test connected Codex
+  const r = await run(['run', '--', 'sh', '-c', show, 'sh', 'two words']);
+  assert.equal(r.code, 7, r.err);
+  assert.equal(r.out, `${saved} http://127.0.0.1:${server.address().port}/p/openai/v1 two words\n`);
+  assert.ok(/OpenAI ready for sh/.test(r.err) && !r.err.includes(saved));
+  assert.match((await run(['run', '--pool', 'nope', '--', 'sh'])).err, /no pool "nope"/);
+  assert.match((await run(['run', '--', 'no-such-program'])).err, /was not found/);
+  assert.match((await run(['run'])).err, /Usage: /);
+  assert.equal((await run(['run', '--', 'sh', '-c', 'kill -TERM $$'])).code, 143);
 });

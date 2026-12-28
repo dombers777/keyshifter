@@ -3,14 +3,14 @@
 // The token is only ever sent to keyshifter.app and only written to the agent configs the user picks, or by "usage" to
 // ~/.keyshifter/usage.json. The KeyShifter app for Mac runs this same file for its Connect buttons.
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { constants, homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   CLAUDE_REMOVE, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, claudeArgs, cleanToken, envLines, fileKind,
-  findProvider, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact, redactKeys, scanText,
+  findProvider, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact, redactKeys, runEnv, savedToken, scanText,
 } from '../lib/core.js';
 import { accountId, claudeAccount, claudeLimits, newState, readLogs, rows, totals, upgrade } from '../lib/usage.js';
 
@@ -31,6 +31,9 @@ Commands:
   connect <tool> [token]
                     The same for one tool and without questions: claude-code, codex, cursor, or usage
                     (the usage command below, kept up to date). The dashboard gives you this line.
+  run -- <command>  Start a program with your keys, without a .env file. It gets a KeyShifter token and
+                    each pool's address as environment variables, for this run only.
+      --pool <name> Only this pool. Can be repeated
   env [provider]    Print the .env lines that send a provider's SDK through the KeyShifter proxy
   doctor            Check your access token against keyshifter.app
   scan [dir]        Find API keys in plain text: .env files under dir (default: this folder),
@@ -46,7 +49,8 @@ Commands:
   --version, -v     Show the version
 
 You need an access token (ks_…). Create one in the dashboard: ${DASHBOARD}
-doctor reads the token from KEYSHIFTER_TOKEN if it is set, otherwise it asks for it.
+doctor reads the token from KEYSHIFTER_TOKEN if it is set, otherwise it asks for it. run uses that one too, or the
+one you connected Claude Code, Codex or Cursor with.
 scan only reads files and makes no network calls. It exits with 0 when it finds no keys, 1 when it
 finds some (so it works as a pre-commit or CI check) and 2 on an error.`;
 
@@ -109,8 +113,8 @@ async function readToken(given) {
 }
 
 // ---------- keyshifter.app ----------
-/** One MCP tools/list call: authenticated, read-only, changes nothing in the vault. */
-async function checkToken(token) {
+/** One MCP call. The answer's result, or why there is none. */
+async function mcp(token, method, params) {
   let res;
   try {
     res = await fetch(MCP_URL, {
@@ -118,7 +122,7 @@ async function checkToken(token) {
       redirect: 'error', // a redirect must never carry the token to another host
       signal: AbortSignal.timeout(15_000),
       headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
     });
   } catch (e) {
     const why = e?.name === 'TimeoutError' ? 'no answer within 15 seconds' : e?.cause?.code ?? e?.message ?? 'network error';
@@ -131,9 +135,15 @@ async function checkToken(token) {
   }
   if (res.status === 429) return { ok: false, message: 'Too many requests from this connection. Wait a minute and try again.' };
   if (!res.ok) return { ok: false, message: server ?? `keyshifter.app answered with HTTP ${res.status}.` };
-  const tools = body?.result?.tools;
-  if (!Array.isArray(tools)) return { ok: false, message: 'keyshifter.app sent an answer this tool does not understand. Try again later.' };
-  return { ok: true, tools: tools.map((t) => t.name) };
+  return body?.result ? { ok: true, result: body.result } : { ok: false, message: server ?? UNKNOWN_ANSWER };
+}
+const UNKNOWN_ANSWER = 'keyshifter.app sent an answer this tool does not understand. Try again later.';
+
+/** Authenticated and read-only: changes nothing in the vault. */
+async function checkToken(token) {
+  const r = await mcp(token, 'tools/list');
+  if (!r.ok) return r;
+  return Array.isArray(r.result.tools) ? { ok: true, tools: r.result.tools.map((t) => t.name) } : { ok: false, message: UNKNOWN_ANSWER };
 }
 
 // ---------- Agents ----------
@@ -284,6 +294,40 @@ async function doctor() {
     say(`Note: ${tilde(CODEX_FILE)} takes the token from KEYSHIFTER_TOKEN, which is not set in this shell, so Codex cannot sign in. "${RUN} connect codex" fixes that.`);
   }
   return 0;
+}
+
+// ---------- run ----------
+async function run(args) {
+  const only = [];
+  while (args[0] === '--pool' && args[1]) only.push(...args.splice(0, 2).slice(1));
+  if (args[0] === '--') args.shift();
+  const [program, ...rest] = args;
+  if (!program || program.startsWith('--')) throw new Error(`Usage: ${RUN} run [--pool <name>] -- <command>\nExample: ${RUN} run -- npm run dev`);
+
+  const read = (file, toml) => (existsSync(file) ? savedToken(readFileSync(file, 'utf8'), toml) : null);
+  const token = cleanToken(process.env.KEYSHIFTER_TOKEN) || read(path.join(HOME, '.claude.json')) || read(CODEX_FILE, true) || read(CURSOR_FILE);
+  if (!token) throw new Error(`No KeyShifter token on this computer yet. Connect Claude Code, Codex or Cursor at ${DASHBOARD}, or set KEYSHIFTER_TOKEN.`);
+  if (!isToken(token)) throw new Error('KEYSHIFTER_TOKEN is set, but it does not look like a KeyShifter token (ks_…).');
+
+  const answer = await mcp(token, 'tools/call', { name: 'list_key_pools', arguments: {} });
+  if (!answer.ok) throw new Error(answer.message);
+  let pools;
+  try { ({ pools } = JSON.parse(answer.result.content[0].text)); } catch {}
+  if (!Array.isArray(pools)) throw new Error(UNKNOWN_ANSWER);
+  const { vars, names, left } = runEnv(pools, token, path.basename(program).replace(/\.\w+$/, ''), only);
+  if (!names.length && !left.length) throw new Error(`This connection can't use any pools yet. Give it one at ${DASHBOARD}.`);
+  // To stderr, so the program's own output stays clean.
+  if (names.length) process.stderr.write(`KeyShifter: ${names.join(', ')} ready for ${program}.\n`);
+  for (const p of left) process.stderr.write(`KeyShifter: ${program} keeps its own login. To pay with your ${p.name} keys instead, add --pool ${p.pool}\n`);
+
+  const windows = process.platform === 'win32'; // npm and npx are .cmd files there, which only a shell can start
+  const child = spawn(program, windows ? rest.map((a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a)) : rest, { stdio: 'inherit', shell: windows, env: { ...process.env, ...vars } });
+  process.on('SIGINT', () => {}); // Ctrl-C reaches the program directly, and it decides when to stop
+  for (const s of ['SIGTERM', 'SIGHUP']) process.on(s, () => child.kill(s));
+  return new Promise((resolve, reject) => {
+    child.on('error', (e) => reject(new Error(e.code === 'ENOENT' ? `"${program}" was not found.` : e.message)));
+    child.on('exit', (code, signal) => resolve(code ?? 128 + (constants.signals[signal] ?? 0)));
+  });
 }
 
 // ---------- scan ----------
@@ -737,6 +781,7 @@ async function main([cmd, ...rest]) {
     case 'setup': return setup();
     case 'connect': return connect(rest);
     case 'env': return env(rest[0]);
+    case 'run': return run(rest);
     case 'doctor': return doctor();
     case 'scan': return scan(rest);
     case 'usage': return usage(rest);

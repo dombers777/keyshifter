@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   MCP_URL, cleanToken, envLines, findProvider, hasCodexEntry, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact,
+  runEnv, savedToken,
 } from '../lib/core.js';
 
 const TOKEN = `ks_0123456789abcdef_${'A'.repeat(40)}b-_`;
@@ -85,4 +86,26 @@ test('env lines match the dashboard format', () => {
   assert.deepEqual(envLines(findProvider('Anthropic')), ['ANTHROPIC_API_KEY=ks_YOUR_TOKEN', 'ANTHROPIC_BASE_URL=https://keyshifter.app/p/anthropic']);
   assert.equal(findProvider('google-gemini').id, 'google');
   assert.equal(findProvider('nope'), null);
+});
+
+test('savedToken reads only the keyshifter entry', () => {
+  const t = `ks_0123456789abcdef_${'a'.repeat(43)}`, other = `ks_fedcba9876543210_${'b'.repeat(43)}`;
+  const json = (mcpServers) => JSON.stringify({ oauth: other, mcpServers });
+  assert.equal(savedToken(json({ keyshifter: { headers: { Authorization: `Bearer ${t}` } } })), t);
+  assert.equal(savedToken(json({ else: { headers: { Authorization: `Bearer ${other}` } } })), null);
+  assert.equal(savedToken('not json'), null);
+  assert.equal(savedToken(`x = "${other}"\n\n${mergeCodexConfig('', t)}\n[else]\ny = "${other}"\n`, true), t);
+  assert.equal(savedToken(`[mcp_servers.keyshifter]\nurl = "x"\n\n[mcp_servers.else]\nhttp_headers = "Bearer ${other}"`, true), null);
+});
+
+test('runEnv sets the first pool of each service, keeps logins alone and never sets other variables', () => {
+  const pool = (id, key, base_url = key.replace(/_KEY$/, '_URL')) => ({ pool: id, name: id, proxy_base_url: `https://keyshifter.app/p/${id}`, env: { key, base_url } });
+  const pools = [pool('one', 'OPENAI_API_KEY'), pool('two', 'OPENAI_API_KEY'), pool('ant', 'ANTHROPIC_API_KEY'), pool('bad', 'NODE_OPTIONS'), pool('bad2', 'A_API_KEY', 'PATH'), pool('bad3', 'B_API_KEY', 'PIP_INDEX_URL'),
+    { ...pool('bad4', 'C_API_KEY'), proxy_base_url: 'https://keyshifter.app.evil.example/p/x' }];
+  const env = (...a) => runEnv(pools, 'T', ...a);
+  assert.deepEqual(env('npm').vars, { OPENAI_API_KEY: 'T', OPENAI_API_URL: 'https://keyshifter.app/p/one', ANTHROPIC_API_KEY: 'T', ANTHROPIC_API_URL: 'https://keyshifter.app/p/ant' });
+  assert.deepEqual([env('claude').names, env('claude').left.map((p) => p.pool)], [['one'], ['ant']]);
+  assert.deepEqual(env('claude', ['ant']).names, ['ant']);
+  assert.equal(env('npm', ['two']).vars.OPENAI_API_URL, 'https://keyshifter.app/p/two');
+  assert.throws(() => env('npm', ['nope']), /no pool "nope"/);
 });

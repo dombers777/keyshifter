@@ -214,7 +214,7 @@ test('scan of a project: skip folders, limits, JSON without raw values, exit cod
   assert.ok(text.out.includes('Import .env') && text.out.includes('https://keyshifter.app/#/keys'));
   assert.ok(text.out.includes('npx github:dombers777/keyshifter env openai'));
   assert.ok(text.out.includes('npx github:dombers777/keyshifter env mistral'));
-  assert.ok(text.out.includes('There is no proxy preset for Hugging Face, Perplexity, GitHub, AWS, Stripe, Cohere, Other'));
+  assert.ok(text.out.includes('There is no proxy preset for AWS, Other'));
 
   const clean = tempDir();
   put(clean, '.env', 'OPENAI_API_KEY=ks_YOUR_TOKEN\nOPENAI_BASE_URL=https://keyshifter.app/p/openai/v1\n');

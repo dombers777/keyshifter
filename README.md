@@ -42,6 +42,7 @@ Requires Node.js 18 or later. The CLI has no dependencies.
 | --- | --- |
 | `setup` | Asks for your token (hidden input), checks it, and connects Claude Code, Cursor and Codex. |
 | `connect <tool> [token]` | The same for one tool and without questions: `claude-code`, `codex`, `cursor`, or `usage` (see below). It asks for the token if you leave it out. |
+| `run -- <command>` | Starts a program with your keys, without a `.env` file. See below. |
 | `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
 | `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
 | `scan [dir]` | Finds API keys in plain text in `.env` files, shell history and agent configs, and tells you how to move them into KeyShifter. Read-only. |
@@ -110,6 +111,19 @@ After the list it prints the next steps: rotate keys from files that are committ
 - **Read-only and offline.** It only reads files. It never changes them and makes no network calls.
 - **Exit codes:** 0 when it finds no keys, 1 when it finds some, 2 on an error. That makes it usable in CI or as a pre-commit check. Keys in gitignored files count too, so the check passes once your `.env` files hold only `ks_` tokens.
 
+## Start a project without a `.env` file: `run`
+
+```sh
+npx github:dombers777/keyshifter run -- npm run dev
+```
+
+Your program gets a KeyShifter token and the address of each pool as environment variables, such as `OPENAI_API_KEY` and `OPENAI_BASE_URL`, for this run only. Nothing is written to disk, and your real keys stay in KeyShifter.
+
+- **Which token:** the one in `KEYSHIFTER_TOKEN`, or the one `setup` or `connect` saved for Claude Code, Codex or Cursor. The program can use every pool of that connection.
+- **Only one pool:** `run --pool openai -- npm run dev`.
+- **Claude Code and Codex:** `run -- claude` leaves out the Anthropic pool and `run -- codex` the OpenAI pool, because those variables would replace your own sign-in. Name the pool with `--pool` if you want that.
+- Some tools ignore the address variable and send the token straight to the provider, which refuses it. Set the pool's address in the code for those.
+
 ## See your Claude Code and Codex usage: `usage`
 
 `usage` adds up what all your Claude Code and Codex accounts used on this computer, and shows it on the [Spending page](https://keyshifter.app/?utm_source=github&utm_medium=readme#/spending): tokens from today to lifetime, what they would cost at API prices, your models, your biggest day, and how much of each plan is used.
@@ -157,8 +171,9 @@ KeyShifter moves to the next key when the provider says a key is rate limited (4
 - **Encrypted on your device.** Your API keys are encrypted in your browser, with a key derived from your master password, before they are uploaded. The server stores only ciphertext.
 - **Face ID, Touch ID or Windows Hello.** Unlock with a passkey on your phone or computer. Its secure hardware unwraps your vault key, so the master password is only the fallback.
 - **Your master password stays with you.** It is never sent to the server, and nobody can reset it for you, KeyShifter included. You get a recovery key when you sign up.
-- **Agents get revocable tokens.** Over MCP, an agent can list your pools, create a project token, read usage and ask for a Cloudflare secret sync that you approve. None of these tools return a raw key. A `reveal_active_key` tool exists for programs that cannot use a proxy, and it is off unless you switch it on for a connection.
+- **Agents get revocable tokens.** Over MCP, an agent can list your pools, create a project token, read usage, ask you for a missing key and ask for a Cloudflare secret sync that you approve. None of these tools return a raw key. A `reveal_active_key` tool exists for programs that cannot use a proxy, and it is off unless you switch it on for a connection.
 - **What the proxy sees.** While it forwards a request, the server holds that key in memory, as any API proxy must. Plaintext keys are never written to disk.
+- **Limits for each connection.** Only reading, a monthly budget, a list of addresses, one network, an end date, or "ask me first": then a request that would change something waits until you allow it in the dashboard.
 - **One place to revoke.** Revoke a connection or project token on the Connections page and it stops working immediately. Your provider keys and your other projects are unaffected.
 
 More detail: [How KeyShifter protects your API keys](https://keyshifter.app/security/?utm_source=github&utm_medium=readme).
@@ -166,7 +181,7 @@ More detail: [How KeyShifter protects your API keys](https://keyshifter.app/secu
 What this CLI does with your token:
 
 - It sends the token only to `https://keyshifter.app`, and refuses redirects.
-- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files). `usage` saves its own token, which can't open any keys, in `~/.keyshifter/usage.json`.
+- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files). `run` passes it to the program you start, as environment variables. `usage` saves its own token, which can't open any keys, in `~/.keyshifter/usage.json`.
 - It never prints the full token. It shows the short form `ks_123456…`, like the dashboard does.
 - It has no telemetry and makes no other network calls. `usage` sends only the totals described above.
 
@@ -198,6 +213,7 @@ To add it to any MCP client by hand:
 | `list_key_pools` | Lists the key pools the connection can use: provider, proxy URL, the active key and the health of each backup key. No secret values. |
 | `setup_project_env` | Creates a revocable project token for one pool and returns the `.env` lines and an SDK snippet. |
 | `get_usage` | Today's usage per key and recent failovers (rate limits, exhausted keys) for one pool or all pools. |
+| `request_key` | Asks you for a key that is missing. You add it in the dashboard, and the connection can use it without seeing it. |
 | `list_sync_targets` | Lists the Cloudflare Workers a pool is synced into, and the secret names it writes. |
 | `get_sync_status` | Shows whether each Worker secret is set and in sync, and the last push. |
 | `request_secret_sync` | Asks you to approve pushing a pool into a Worker's secrets. Nothing is pushed until you click Approve in the dashboard. |
@@ -209,7 +225,9 @@ To add it to any MCP client by hand:
 
 **Other MCP clients:** any client that can connect to a remote MCP server over HTTP with an `Authorization` header can use the same server, `https://keyshifter.app/mcp`, with your token.
 
-**Providers:** OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, xAI, DeepSeek, Together AI, ElevenLabs and Replicate, plus any other HTTP API you add yourself in the dashboard.
+**AI providers:** OpenAI, Anthropic, Google Gemini, OpenRouter, Groq, Mistral, xAI, DeepSeek, Together AI, Perplexity, Cohere, Fireworks AI, Cerebras, Kimi, Hugging Face, ElevenLabs, Deepgram, AssemblyAI, Stability AI and Replicate.
+
+**Other services:** Tavily, Firecrawl, Exa, Brave Search, GitHub, Stripe, Resend and Notion, plus any other HTTP API you add yourself in the dashboard.
 
 ## FAQ
 
