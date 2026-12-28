@@ -1,16 +1,19 @@
 #!/usr/bin/env node
 // KeyShifter CLI: connect coding agents to https://keyshifter.app. No dependencies, no telemetry.
-// The token is only ever sent to keyshifter.app and only written to the agent configs the user picks.
+// The token is only ever sent to keyshifter.app and only written to the agent configs the user picks, or by "usage" to
+// ~/.keyshifter/usage.json.
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   CODEX_BLOCK, CODEX_EXPORT, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, addCodexBlock, claudeArgs,
   claudeCommand, cleanToken, cursorSnippet, envLines, fileKind, findProvider, hasCodexEntry, isToken, mask,
   mergeCursorConfig, redact, redactKeys, scanText,
 } from '../lib/core.js';
+import { claudeLimits, monthTotals, newState, readLogs } from '../lib/usage.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const RUN = 'npx github:dombers777/keyshifter';
@@ -33,6 +36,10 @@ Commands:
                     shell history and agent configs. Prints masked keys and how to move them.
       --no-home     Only scan dir, not your shell history and home folder agent configs
       --json        Print the masked findings as JSON
+  usage             Show your Claude Code and Codex usage and plan limits on your Spending page.
+                    Adds up the token counts in their log files on this computer and sends only
+                    the totals per day and model. Run it again any time to update.
+      --stop        Stop the background updates and delete the saved token
   --help, -h        Show this help
   --version, -v     Show the version
 
@@ -74,9 +81,8 @@ async function yes(question, dflt) {
   return a ? a.startsWith('y') : dflt;
 }
 
-async function askToken() {
-  say(`Paste your KeyShifter access token. It starts with ks_ and is shown once, when you create a`);
-  say(`connection at ${DASHBOARD}. The input is hidden.`);
+async function askToken(where = [`Paste your KeyShifter access token. It starts with ks_ and is shown once, when you create a`, `connection at ${DASHBOARD}. The input is hidden.`]) {
+  where.forEach((l) => say(l));
   for (let i = 0; i < 3; i++) {
     const t = cleanToken(await ask('Token: ', { hidden: true }));
     if (!t) throw new Error('No token entered.');
@@ -495,6 +501,165 @@ function scan(args) {
   }
 }
 
+// ---------- usage ----------
+const USAGE_DIR = path.join(HOME, '.keyshifter');
+const USAGE_FILE = path.join(USAGE_DIR, 'usage.json'); // the token and how far the logs were read
+const USAGE_COPY = path.join(USAGE_DIR, 'cli'); // what the background job runs, because npx may delete its own copy
+const SPENDING = `${SITE}/#/spending`;
+const JOB = 'app.keyshifter.usage';
+const JOB_FILE = path.join(HOME, 'Library', 'LaunchAgents', `${JOB}.plist`);
+const JOB_MINUTES = 15;
+const CLAUDE_MINUTES = 30; // asking Claude Code for its limits takes it several seconds of work
+const LOGS = {
+  claude: [path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects')],
+  codex: ['sessions', 'archived_sessions'].map((d) => path.join(path.dirname(CODEX_FILE), d)),
+};
+const TOOL_NAMES = { claude: 'Claude Code', codex: 'Codex' };
+
+async function sendUsage(token, days, limits) {
+  for (let i = 0; i === 0 || i < days.length; i += 1000) {
+    let res;
+    try {
+      res = await fetch(`${SITE}/api/agent-usage`, {
+        method: 'POST',
+        redirect: 'error', // a redirect must never carry the token to another host
+        signal: AbortSignal.timeout(30_000),
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ days: days.slice(i, i + 1000), limits }),
+      });
+    } catch (e) {
+      throw new Error(`Could not reach keyshifter.app (${e?.cause?.code ?? e?.name ?? 'network error'}). Check your internet connection.`);
+    }
+    if (res.ok) continue;
+    const body = await res.json().catch(() => null);
+    const error = new Error(typeof body?.error === 'string' ? redact(body.error, token) : `keyshifter.app answered with HTTP ${res.status}.`);
+    error.refused = res.status === 401 || res.status === 403;
+    throw error;
+  }
+}
+
+/** Claude Code itself: the one on the PATH, or the newest copy inside the Claude app for Mac. */
+function claudeProgram() {
+  const own = which('claude');
+  if (own) return own;
+  const dir = path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code');
+  try {
+    return readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile() && e.name === 'claude').map((e) => path.join(e.parentPath ?? e.path, e.name))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).pop() ?? null;
+  } catch { return null; }
+}
+
+/** Asks Claude Code for its own /usage report. It answers without using the plan, and its login stays with it. */
+function askClaudeLimits() {
+  const program = claudeProgram();
+  if (!program) return null;
+  const { CLAUDECODE, ...env } = process.env; // so it also answers when this runs inside Claude Code
+  const r = spawnSync(program, [
+    '-p', '/usage', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '',
+  ], { cwd: tmpdir(), env, encoding: 'utf8', timeout: 90_000, maxBuffer: 16 << 20, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  return claudeLimits(r.stdout);
+}
+
+function saveUsage(state) {
+  mkdirSync(USAGE_DIR, { recursive: true, mode: 0o700 });
+  writeFileSync(`${USAGE_FILE}.new`, JSON.stringify(state), { mode: 0o600 });
+  renameSync(`${USAGE_FILE}.new`, USAGE_FILE);
+}
+
+const launchctl = (...args) => spawnSync('launchctl', args, { stdio: 'ignore' }).status === 0;
+
+/** shortcut: background updates are for Macs only (launchd). Add a scheduled task when someone on Windows or Linux asks. */
+function startJob() {
+  const here = fileURLToPath(new URL('..', import.meta.url));
+  if (path.resolve(here) !== USAGE_COPY) {
+    for (const f of ['bin', 'lib', 'package.json']) cpSync(path.join(here, f), path.join(USAGE_COPY, f), { recursive: true });
+  }
+  const xml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+  const list = [process.execPath, path.join(USAGE_COPY, 'bin', 'keyshifter.js'), 'usage', '--background'];
+  mkdirSync(path.dirname(JOB_FILE), { recursive: true });
+  writeFileSync(JOB_FILE, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>${JOB}</string>
+  <key>ProgramArguments</key><array>${list.map((a) => `<string>${xml(a)}</string>`).join('')}</array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>${xml(process.env.PATH ?? '')}</string></dict>
+  <key>StartInterval</key><integer>${JOB_MINUTES * 60}</integer>
+  <key>ProcessType</key><string>Background</string>
+</dict></plist>
+`);
+  const domain = `gui/${process.getuid()}`;
+  launchctl('bootout', `${domain}/${JOB}`); // an older one
+  return launchctl('bootstrap', domain, JOB_FILE);
+}
+
+function stopUsage() {
+  rmSync(JOB_FILE, { force: true });
+  rmSync(USAGE_FILE, { force: true });
+  rmSync(USAGE_COPY, { recursive: true, force: true });
+  if (process.platform === 'darwin') launchctl('bootout', `gui/${process.getuid()}/${JOB}`); // last: it may end this very process
+}
+
+const compact = (n) => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
+
+async function usage(args) {
+  if (args[0] === '--stop') {
+    stopUsage();
+    say(`Stopped, and the saved token is deleted. To remove the numbers from your Spending page too, revoke the connection at ${DASHBOARD}.`);
+    return 0;
+  }
+  const background = args[0] === '--background';
+  if (args.length && !background) throw new Error(`Unknown option "${args[0]}". Use --stop, or no option.`);
+  let state = null;
+  try { state = JSON.parse(readFileSync(USAGE_FILE, 'utf8')); } catch {}
+  const first = !isToken(state?.token);
+  if (first) {
+    if (background) return 1;
+    needTerminal('usage');
+    say('KeyShifter usage\n');
+    say('Shows the tokens your Claude Code and Codex use, and how much of your plan is left, on your');
+    say('Spending page. Their log files are read on this computer. Only the totals per day and model and');
+    say('the limits are sent. Your chats, file names and project names are not.\n');
+    state = newState(await askToken([`Paste the token you get at ${SPENDING} when you press`, 'Connect this computer. The input is hidden.']));
+    await sendUsage(state.token, [], {}); // is this the right kind of token?
+  }
+
+  try {
+    if (!background) say('Reading the logs. The first time can take a few minutes...');
+    const days = readLogs(state, LOGS), before = state.sent_limits ?? '';
+    if (days.some((d) => d.tool === 'claude')) state.claude_used = true;
+    if (!background || (state.claude_used && Date.now() - (state.claude_asked ?? 0) > CLAUDE_MINUTES * 60_000)) {
+      state.claude_asked = Date.now();
+      state.claude_used = false;
+      const limits = askClaudeLimits();
+      if (limits) state.limits.claude = limits;
+    }
+    // Nothing new: no request.
+    if (!background || days.length || JSON.stringify(state.limits) !== before) await sendUsage(state.token, days, state.limits);
+    state.sent_limits = JSON.stringify(state.limits);
+    saveUsage(state); // only after sending, so a failed run is made up for by the next one
+  } catch (e) {
+    if (background && e.refused) stopUsage(); // revoked in the dashboard
+    throw e;
+  }
+  if (background) return 0;
+
+  const totals = monthTotals(state);
+  for (const tool of Object.keys(TOOL_NAMES)) {
+    const limits = state.limits[tool]?.windows.filter((w) => !w.resets_at || w.resets_at > Date.now()).map((w) => `${w.name} ${Math.round(w.percent)}%`).join(', ');
+    say(`  ${TOOL_NAMES[tool].padEnd(12)} ${totals[tool] ? `${compact(totals[tool])} tokens this month` : 'nothing this month'}${limits ? `. Limits used: ${limits}` : ''}`);
+  }
+  say(`\nSent. See it at ${SPENDING}`);
+  if (first) {
+    if (process.platform === 'darwin' && await yes(`\nKeep it up to date in the background, every ${JOB_MINUTES} minutes?`, true)) {
+      if (!startJob()) throw new Error(`macOS did not start the background job. Run "${RUN} usage" again whenever you want to update.`);
+      say(`Done. Stop it any time with: ${RUN} usage --stop`);
+    } else say(`Run "${RUN} usage" again whenever you want to update.`);
+    say(`The token is saved in ${tilde(USAGE_FILE)}, readable only by you. It can report usage and nothing else.`);
+  }
+  return 0;
+}
+
 async function main([cmd, ...rest]) {
   switch (cmd) {
     case undefined: case 'help': case '--help': case '-h': say(HELP); return 0;
@@ -503,6 +668,7 @@ async function main([cmd, ...rest]) {
     case 'env': return env(rest[0]);
     case 'doctor': return doctor();
     case 'scan': return scan(rest);
+    case 'usage': return usage(rest);
     default:
       process.stderr.write(`Unknown command "${cmd}". Run "${RUN} --help" to see the commands.\n`);
       return 1;

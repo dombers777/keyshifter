@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { claudeLimits, firstDay, monthTotals, newLines, newState, readLogs } from '../lib/usage.js';
+
+const NOW = Date.parse('2026-12-27T12:00:00Z');
+const line = (o) => JSON.stringify(o) + '\n';
+const claude = (id, out, more = {}) => line({
+  type: 'assistant', timestamp: '2026-12-27T10:00:00.000Z',
+  message: { id, model: 'claude-opus-5-6', content: [{ type: 'text', text: 'SECRET CHAT "usage":{ TEXT' }], usage: { input_tokens: 10, cache_read_input_tokens: 100, cache_creation_input_tokens: 20, cache_creation: { ephemeral_1h_input_tokens: 5 }, output_tokens: out } },
+  ...more,
+});
+const codex = (id, more = {}) => line({ type: 'token_usage_record', timestamp: '2026-12-26T10:00:00.000Z', payload: { response_id: id, model: 'gpt-6.3-astra', usage: { input_tokens: 50, cached_input_tokens: 30, cache_write_input_tokens: 0, output_tokens: 7, total_tokens: 57 } }, ...more });
+const limits = (at, used, more = {}) => line({ type: 'event_msg', timestamp: at, payload: { type: 'token_count', rate_limits: { limit_id: 'codex', primary: { used_percent: used, window_minutes: 300, resets_at: 1798380000 }, secondary: { used_percent: 9.5, window_minutes: 10080, resets_at: 1798929188 }, ...more } } });
+
+function setup() {
+  const dir = mkdtempSync(path.join(tmpdir(), 'ks-usage-'));
+  const dirs = { claude: [path.join(dir, 'claude')], codex: [path.join(dir, 'codex'), path.join(dir, 'missing')] };
+  mkdirSync(path.join(dirs.claude[0], 'project', 'subagents'), { recursive: true });
+  mkdirSync(dirs.codex[0]);
+  return { dir, dirs, a: path.join(dirs.claude[0], 'project', 'a.jsonl'), c: path.join(dirs.codex[0], 'c.jsonl') };
+}
+
+test('counts each answer once, and picks up where it stopped', () => {
+  const { dir, dirs, a, c } = setup();
+  try {
+    // One answer is logged several times while it grows. The last line isn't finished yet.
+    writeFileSync(a, line({ type: 'user', message: 'hi' }) + claude('msg_000000000001', 1) + claude('msg_000000000001', 40) + claude('msg_000000000002', 5).slice(0, 50));
+    writeFileSync(c, codex('resp_0000000000c1') + limits('2026-12-26T10:00:00Z', 20));
+    let state = newState('t');
+    let rows = readLogs(state, dirs, NOW);
+    assert.deepEqual(rows, [
+      { day: '2026-12-27', tool: 'claude', model: 'claude-opus-5-6', input: 130, output: 40, read: 100, write: 20, long: 5 },
+      { day: '2026-12-26', tool: 'codex', model: 'gpt-6.3-astra', input: 50, output: 7, read: 30, write: 0, long: 0 },
+    ]);
+    assert.ok(!JSON.stringify([rows, state]).includes('SECRET'));
+    state = JSON.parse(JSON.stringify(state));
+    assert.deepEqual(readLogs(state, dirs, NOW), []);
+
+    appendFileSync(a, claude('msg_000000000002', 5).slice(50) + claude('msg_000000000002', 6));
+    // A resumed chat starts with a copy of the old one. A Codex chat that is archived moves to another folder.
+    writeFileSync(path.join(path.dirname(a), 'subagents', 'b.jsonl'), claude('msg_000000000001', 40) + claude('msg_000000000003', 1));
+    renameSync(c, path.join(dirs.codex[0], 'moved.jsonl'));
+    rows = readLogs(state, dirs, NOW);
+    assert.deepEqual(rows, [{ day: '2026-12-27', tool: 'claude', model: 'claude-opus-5-6', input: 390, output: 47, read: 300, write: 60, long: 15 }]);
+    assert.deepEqual(monthTotals(state, NOW), { claude: 437, codex: 57 });
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('leaves out what is not an answer, not known, or too old', () => {
+  const { dir, dirs, a, c } = setup();
+  try {
+    writeFileSync(a, claude('msg_1', 1, { timestamp: '2026-10-31T23:00:00Z' }) + claude('msg_2', 1, { type: 'progress' }) + 'not json "usage":{\n' + line({ type: 'assistant', timestamp: '2026-12-01T00:00:00Z', message: { id: 'x', model: '<synthetic>', usage: { input_tokens: 5 } } }));
+    writeFileSync(c, codex('r', { payload: { usage: {} } }) + limits('2026-12-26T10:00:00Z', 1, { limit_id: 'another' }));
+    const state = newState('t');
+    assert.deepEqual(readLogs(state, dirs, NOW), []);
+    assert.deepEqual(state.limits, {});
+    assert.equal(firstDay(Date.parse('2027-01-05T00:00:00Z')), '2026-12-01');
+    state.days['2026-10-02 claude x'] = [1, 1, 0, 0, 0]; state.seen['2026-10'] = ['a'];
+    readLogs(state, dirs, NOW);
+    assert.deepEqual([state.days, state.seen], [{}, {}]);
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('reads the newest limits of both tools', () => {
+  const { dir, dirs, c } = setup();
+  try {
+    writeFileSync(c, limits('2026-12-26T12:00:00Z', 30) + limits('2026-12-26T11:00:00Z', 20));
+    const state = newState('t');
+    readLogs(state, dirs, NOW);
+    assert.deepEqual(state.limits.codex, { read_at: Date.parse('2026-12-26T12:00:00Z'), windows: [
+      { name: '5 hours', percent: 30, resets_at: 1798380000000 }, { name: 'Week', percent: 9.5, resets_at: 1798929188000 }] });
+  } finally { rmSync(dir, { recursive: true }); }
+  const report = line({ type: 'system' }) + line({ type: 'assistant', usage_report: { rate_limits: { limits: [
+    { group: 'session', percent: 5, resets_at: '2026-12-27T14:30:00+00:00', scope: null }, { group: 'weekly', percent: 47, resets_at: null, scope: null },
+    { group: 'weekly', percent: 0, resets_at: null, scope: { model: { display_name: 'Fable' } } }] } } });
+  assert.deepEqual(claudeLimits(report, NOW), { read_at: NOW, windows: [
+    { name: '5 hours', percent: 5, resets_at: Date.parse('2026-12-27T14:30:00Z') }, { name: 'Week', percent: 47, resets_at: null }, { name: 'Week (Fable)', percent: 0, resets_at: null }] });
+  assert.equal(claudeLimits('{"type":"result","result":"not signed in"}'), null);
+});
+
+test('finds lines across chunks and skips one that is too long', () => {
+  const { dir, a } = setup();
+  try {
+    const long = 'x'.repeat(5 << 20);
+    writeFileSync(a, `${long} mark 1\n${'y'.repeat(40 << 20)} mark 2\nmark 3 ✓\nunfinished mark`);
+    const got = [];
+    const at = newLines(a, 0, ['mark'], (l) => got.push(l.slice(-8)));
+    assert.deepEqual(got, ['x mark 1', 'mark 3 ✓']);
+    appendFileSync(a, ' 4\n');
+    newLines(a, at, ['mark'], (l) => got.push(l));
+    assert.equal(got[2], 'unfinished mark 4');
+  } finally { rmSync(dir, { recursive: true }); }
+});

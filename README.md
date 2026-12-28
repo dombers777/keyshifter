@@ -42,6 +42,7 @@ Requires Node.js 18 or later. The CLI has no dependencies.
 | `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
 | `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
 | `scan [dir]` | Finds API keys in plain text in `.env` files, shell history and agent configs, and tells you how to move them into KeyShifter. Read-only. |
+| `usage` | Shows your Claude Code and Codex tokens and plan limits on your Spending page. Sends only totals. |
 | `--help`, `--version` | Show help or the version. |
 
 What `setup` does for each agent:
@@ -104,6 +105,26 @@ After the list it prints the next steps: rotate keys from files that are committ
 - **Read-only and offline.** It only reads files. It never changes them and makes no network calls.
 - **Exit codes:** 0 when it finds no keys, 1 when it finds some, 2 on an error. That makes it usable in CI or as a pre-commit check. Keys in gitignored files count too, so the check passes once your `.env` files hold only `ks_` tokens.
 
+## See your Claude Code and Codex usage: `usage`
+
+`usage` shows how many tokens Claude Code and Codex use on your computer, what they would cost at API prices, and how much of your plan's limits is used. You see it on the [Spending page](https://keyshifter.app/?utm_source=github&utm_medium=readme#/spending).
+
+1. On the Spending page, click **Connect this computer** and copy the token.
+2. Run the command and paste the token:
+
+   ```sh
+   npx github:dombers777/keyshifter usage
+   ```
+
+On a Mac it then asks whether to keep the numbers up to date in the background, every 15 minutes. On Windows and Linux, run the command again when you want to update.
+
+- **What it reads:** the log files in `~/.claude/projects` and `~/.codex/sessions`, for this month and the last one. An answer that appears in several files, because a chat was resumed or forked, is counted once.
+- **What it sends:** tokens per day, tool and model, and each limit's name, percentage and reset time. Your chats, file names and project names stay on your computer.
+- **How it gets the limits:** Codex writes them to its log. For Claude, it runs Claude Code's own `/usage` report, which doesn't use up your plan. It never reads the login of either tool.
+- **What it stores:** the token and how far it has read, in `~/.keyshifter/usage.json`, readable only by you. This kind of token can only report usage. It can't open any of your keys.
+- **To stop:** `npx github:dombers777/keyshifter usage --stop` removes the background job and the token. Revoking the connection in the dashboard also deletes the numbers there.
+- **Limits of this:** both log formats are internal to those tools and can change with an update. Codex versions that don't log usage per answer aren't counted.
+
 ## What happens to a request
 
 Your code or agent sends its request to the pool's proxy URL, with the KeyShifter token where the API key would go. KeyShifter checks the token, adds the real key and forwards the request to the provider. Streaming responses work as usual.
@@ -139,9 +160,9 @@ More detail: [How KeyShifter protects your API keys](https://keyshifter.app/secu
 What this CLI does with your token:
 
 - It sends the token only to `https://keyshifter.app`, and refuses redirects.
-- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files).
+- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files). `usage` saves its own token, which can't open any keys, in `~/.keyshifter/usage.json`.
 - It never prints the full token. It shows the short form `ks_123456…`, like the dashboard does.
-- It has no telemetry and makes no other network calls.
+- It has no telemetry and makes no other network calls. `usage` sends only the totals described above.
 
 ## MCP server
 
