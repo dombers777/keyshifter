@@ -23,14 +23,16 @@ KeyShifter keeps the real keys in an encrypted vault. Agents and apps get a KeyS
 ## Quick start (about 30 seconds)
 
 1. Create a vault at [keyshifter.app](https://keyshifter.app/?utm_source=github&utm_medium=readme) and add your keys. You can paste them one at a time or drop in a `.env` file.
-2. Open [Connections](https://keyshifter.app/?utm_source=github&utm_medium=readme#/connections), pick your agent and click **Create token**. Copy the token. It is shown only once.
-3. Run the setup and paste the token when it asks:
+2. Open [Connections](https://keyshifter.app/?utm_source=github&utm_medium=readme#/connections) and press **Connect** next to your agent.
+3. Paste the line it gives you into your terminal. It looks like this:
 
    ```sh
-   npx github:dombers777/keyshifter setup
+   npx -y github:dombers777/keyshifter connect claude-code ks_…
    ```
 
-Setup checks the token with keyshifter.app, finds the agents installed on your computer and connects the ones you pick. Then ask your agent something like "set this project up to use OpenAI". It calls `setup_project_env`, gets a project token and a proxy URL, and writes them to the project's `.env`. The raw key never appears in the chat or in your files.
+The [KeyShifter app for Mac](https://keyshifter.app/download/?utm_source=github&utm_medium=readme) runs this same command for you when you press **Connect**. To connect several agents with one token, run `npx github:dombers777/keyshifter setup` instead.
+
+Then ask your agent something like "set this project up to use OpenAI". It calls `setup_project_env`, gets a project token and a proxy URL, and writes them to the project's `.env`. The raw key never appears in the chat or in your files.
 
 Requires Node.js 18 or later. The CLI has no dependencies.
 
@@ -39,17 +41,20 @@ Requires Node.js 18 or later. The CLI has no dependencies.
 | Command | What it does |
 | --- | --- |
 | `setup` | Asks for your token (hidden input), checks it, and connects Claude Code, Cursor and Codex. |
+| `connect <tool> [token]` | The same for one tool and without questions: `claude-code`, `codex`, `cursor`, or `usage` (see below). It asks for the token if you leave it out. |
 | `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
 | `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
 | `scan [dir]` | Finds API keys in plain text in `.env` files, shell history and agent configs, and tells you how to move them into KeyShifter. Read-only. |
 | `usage` | Shows what all your Claude Code and Codex accounts used, and how much of each plan is left, on your Spending page. Sends only totals. |
 | `--help`, `--version` | Show help or the version. |
 
-What `setup` does for each agent:
+What `setup` and `connect` do for each agent:
 
-- **Claude Code:** runs `claude mcp add` with user scope, so every Claude Code session on your computer can use KeyShifter. If `claude` is not on your PATH, it prints the command for you to run.
+- **Claude Code:** runs `claude mcp add` with user scope, so every Claude Code session on your computer can use KeyShifter. If `claude` is not on your PATH, it uses the copy inside the Claude app for Mac. An older `keyshifter` entry is replaced.
 - **Cursor:** adds a `keyshifter` entry to `~/.cursor/mcp.json`. Your other MCP servers stay as they are, and the old file is saved next to it as a backup first.
-- **Codex:** appends a `[mcp_servers.keyshifter]` table to `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), after a backup. Nothing else in the file changes, and it does nothing if a `keyshifter` entry is already there. Codex reads the token from the `KEYSHIFTER_TOKEN` environment variable, so setup shows you the line to add to your shell profile.
+- **Codex:** adds a `[mcp_servers.keyshifter]` table with the token to `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), after a backup. The Codex app, its command line and its editor extension all read this file. If the table is already there, only its address and token change. Nothing else in the file changes.
+
+The settings files that hold a token are made readable only by you.
 
 `env` writes only the two lines to stdout, so you can append them straight to a file:
 
@@ -109,14 +114,14 @@ After the list it prints the next steps: rotate keys from files that are committ
 
 `usage` adds up what all your Claude Code and Codex accounts used on this computer, and shows it on the [Spending page](https://keyshifter.app/?utm_source=github&utm_medium=readme#/spending): tokens from today to lifetime, what they would cost at API prices, your models, your biggest day, and how much of each plan is used.
 
-1. On the Spending page, open **Claude Code and Codex**, click **Connect this computer** and copy the token.
-2. Run the command and paste the token:
+1. On the Spending page, open **Claude Code and Codex** and press **Connect this computer**.
+2. Paste the line it gives you into your terminal:
 
    ```sh
-   npx github:dombers777/keyshifter usage
+   npx -y github:dombers777/keyshifter connect usage ks_…
    ```
 
-On a Mac it then asks whether to keep the numbers up to date in the background, every 15 minutes. On Windows and Linux, run the command again when you want to update.
+On a Mac it then keeps the numbers up to date in the background, every 15 minutes. On Windows and Linux, run `npx github:dombers777/keyshifter usage` when you want to update.
 
 - **Several accounts:** it looks in every `~/.claude*` and `~/.codex*` folder. Codex notes the account in each chat, and the Claude app for Mac keeps its chats in a folder per account. Other Claude chats count for the account that is signed in when they are first read. If you keep an account in another folder, add it once: `npx github:dombers777/keyshifter usage --add ~/your/folder`.
 - **What it reads:** the token counts in those tools' log files, as far back as they go, and from Claude Code's settings which account is signed in. An answer that appears in several files, because a chat was resumed or forked, is counted once.

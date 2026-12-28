@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  CODEX_BLOCK, MCP_URL, addCodexBlock, cleanToken, envLines, findProvider, hasCodexEntry, isToken, mask,
-  mergeCursorConfig, redact,
+  MCP_URL, cleanToken, envLines, findProvider, hasCodexEntry, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact,
 } from '../lib/core.js';
 
 const TOKEN = `ks_0123456789abcdef_${'A'.repeat(40)}b-_`;
@@ -43,18 +42,32 @@ test('Cursor merge refuses files it cannot merge safely', () => {
   assert.throws(() => mergeCursorConfig('{"mcpServers": []}', TOKEN));
 });
 
+const CODEX_BLOCK = (token) => `[mcp_servers.keyshifter]\nurl = "${MCP_URL}"\nhttp_headers = { Authorization = "Bearer ${token}" }\n`;
+
 test('Codex block is appended without touching existing content', () => {
   const before = 'model = "gpt-5"\n\n[mcp_servers.other]\ncommand = "x"';
-  const after = addCodexBlock(before);
-  assert.ok(after.startsWith(before + '\n'));
-  assert.ok(after.endsWith(`\n\n${CODEX_BLOCK}`));
-  assert.equal(addCodexBlock(null), CODEX_BLOCK);
-  assert.equal(addCodexBlock(''), CODEX_BLOCK);
-  assert.ok(!CODEX_BLOCK.includes('ks_'), 'the token never goes into config.toml');
+  assert.equal(mergeCodexConfig(before, TOKEN), `${before}\n\n${CODEX_BLOCK(TOKEN)}`);
+  assert.equal(mergeCodexConfig(null, TOKEN), CODEX_BLOCK(TOKEN));
+  assert.equal(mergeCodexConfig('', TOKEN), CODEX_BLOCK(TOKEN));
+});
+
+test('Codex: a new token replaces the old one, and everything else in the file stays', () => {
+  const other = TOKEN.replace('0123', '4567'), rest = '\n[mcp_servers.keyshifter.tools.get_usage]\napproval_mode = "approve"\n\n[tui]\ntheme = "x"\n';
+  assert.equal(mergeCodexConfig(`a = 1\n\n${CODEX_BLOCK(other)}${rest}`, TOKEN), `a = 1\n\n${CODEX_BLOCK(TOKEN)}${rest}`);
+  // What this tool wrote before 0.5.0, with a setting and a comment of the user's own.
+  const old = '[mcp_servers.keyshifter]\nurl = "https://keyshifter.app/mcp"\nbearer_token_env_var = "KEYSHIFTER_TOKEN"\n# slow network\nstartup_timeout_sec = 20\n';
+  assert.equal(mergeCodexConfig(old + rest, TOKEN), `${CODEX_BLOCK(TOKEN)}# slow network\nstartup_timeout_sec = 20\n${rest}`);
+  assert.equal(mergeCodexConfig(old.trimEnd(), TOKEN), `${CODEX_BLOCK(TOKEN)}# slow network\nstartup_timeout_sec = 20`);
+  for (const t of [
+    '[mcp_servers.keyshifter]\nargs = [\n  "a",\n]\n',
+    '[mcp_servers.keyshifter]\nnote = \"\"\"\n[not a table]\n\"\"\"\n',
+    'mcp_servers.keyshifter.url = "x"',
+    '[mcp_servers]\nkeyshifter = { url = "x" }',
+    '[mcp_servers.keyshifter.env]\nA = "1"',
+  ]) assert.throws(() => mergeCodexConfig(t, TOKEN), t);
 });
 
 test('Codex entry is detected in its common forms, so it is never added twice', () => {
-  assert.equal(addCodexBlock(addCodexBlock('a = 1\n')), null);
   for (const t of [
     '[mcp_servers.keyshifter]\nurl = "x"',
     '  [ mcp_servers."keyshifter" ]',

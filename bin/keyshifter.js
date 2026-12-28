@@ -1,19 +1,18 @@
 #!/usr/bin/env node
 // KeyShifter CLI: connect coding agents to https://keyshifter.app. No dependencies, no telemetry.
 // The token is only ever sent to keyshifter.app and only written to the agent configs the user picks, or by "usage" to
-// ~/.keyshifter/usage.json.
+// ~/.keyshifter/usage.json. The KeyShifter app for Mac runs this same file for its Connect buttons.
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CODEX_BLOCK, CODEX_EXPORT, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, addCodexBlock, claudeArgs,
-  claudeCommand, cleanToken, cursorSnippet, envLines, fileKind, findProvider, hasCodexEntry, isToken, mask,
-  mergeCursorConfig, redact, redactKeys, scanText,
+  CLAUDE_REMOVE, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, claudeArgs, cleanToken, envLines, fileKind,
+  findProvider, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact, redactKeys, scanText,
 } from '../lib/core.js';
-import { accountId, claudeAccount, claudeLimits, newState, readLogs, totals } from '../lib/usage.js';
+import { accountId, claudeAccount, claudeLimits, newState, readLogs, rows, totals } from '../lib/usage.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const RUN = 'npx github:dombers777/keyshifter';
@@ -22,7 +21,6 @@ const CURSOR_FILE = path.join(HOME, '.cursor', 'mcp.json');
 const CODEX_FILE = path.join(process.env.CODEX_HOME || path.join(HOME, '.codex'), 'config.toml');
 const tilde = (p) => (p === HOME || p.startsWith(HOME + path.sep) ? '~' + p.slice(HOME.length) : p);
 const say = (s = '') => process.stdout.write(s + '\n');
-const indent = (s) => s.replace(/^/gm, '    ');
 
 const HELP = `KeyShifter ${VERSION}: connect your coding agents to ${SITE}
 
@@ -30,6 +28,9 @@ Usage: ${RUN} <command>
 
 Commands:
   setup             Connect Claude Code, Cursor and Codex to the KeyShifter MCP server
+  connect <tool> [token]
+                    The same for one tool and without questions: claude-code, codex, cursor, or usage
+                    (the usage command below, kept up to date). The dashboard gives you this line.
   env [provider]    Print the .env lines that send a provider's SDK through the KeyShifter proxy
   doctor            Check your access token against keyshifter.app
   scan [dir]        Find API keys in plain text: .env files under dir (default: this folder),
@@ -82,19 +83,29 @@ async function yes(question, dflt) {
   return a ? a.startsWith('y') : dflt;
 }
 
+const NOT_A_TOKEN = 'That does not look like a KeyShifter token. It should look like ks_<16 hex characters>_<43 characters>.';
+
 async function askToken(where = [`Paste your KeyShifter access token. It starts with ks_ and is shown once, when you create a`, `connection at ${DASHBOARD}. The input is hidden.`]) {
   where.forEach((l) => say(l));
   for (let i = 0; i < 3; i++) {
     const t = cleanToken(await ask('Token: ', { hidden: true }));
     if (!t) throw new Error('No token entered.');
     if (isToken(t)) return t;
-    say('That does not look like a KeyShifter token. It should look like ks_<16 hex characters>_<43 characters>.');
+    say(NOT_A_TOKEN);
   }
   throw new Error('No valid token entered.');
 }
 
 function needTerminal(cmd) {
   if (!process.stdin.isTTY) throw new Error(`"${cmd}" asks questions, so run it in a terminal.`);
+}
+
+/** From the command, piped in (the Mac app does that, so it never shows in the list of running programs), or asked for. */
+async function readToken(given) {
+  if (!given && process.stdin.isTTY) return askToken();
+  const t = cleanToken(given ?? readFileSync(0, 'utf8'));
+  if (!isToken(t)) throw new Error(NOT_A_TOKEN);
+  return t;
 }
 
 // ---------- keyshifter.app ----------
@@ -146,84 +157,46 @@ function backup(file) {
   return copy;
 }
 
+// Each of these throws when it could not connect, and replaces the token of an earlier connection.
+
 function connectClaude(token) {
-  const bin = which('claude');
-  if (!bin) {
-    say('  The claude command is not on your PATH. Run this yourself, with your token in place of the placeholder:');
-    say(indent(claudeCommand()));
-    return false;
-  }
+  const bin = claudeProgram();
+  if (!bin) throw new Error('Claude Code was not found on this computer. Install it, then try again.');
   // .cmd shims on Windows need a shell, and a shell needs quoted arguments. Every argument here is quote-free.
   const shell = /\.(cmd|bat)$/i.test(bin);
-  const r = shell
-    ? spawnSync(`"${bin}"`, claudeArgs(token).map((a) => `"${a}"`), { encoding: 'utf8', shell: true })
-    : spawnSync(bin, claudeArgs(token), { encoding: 'utf8' });
-  if (r.status === 0) {
-    say('  Added the keyshifter MCP server to Claude Code for every folder (--scope user).');
-    return true;
-  }
-  const out = redact(`${r.stderr ?? ''}${r.stdout ?? ''}`.trim() || r.error?.message || 'unknown error', token);
-  say(`  claude mcp add failed: ${out}`);
-  if (/already exists/i.test(out)) say('  Remove the old entry with "claude mcp remove keyshifter -s user", then run setup again.');
-  return false;
+  const run = (args) => {
+    const r = shell
+      ? spawnSync(`"${bin}"`, args.map((a) => `"${a}"`), { encoding: 'utf8', shell: true })
+      : spawnSync(bin, args, { encoding: 'utf8' });
+    return r.status === 0 ? null : redact(`${r.stderr ?? ''}${r.stdout ?? ''}`.trim() || r.error?.message || `it stopped (${r.signal ?? r.status})`, token);
+  };
+  let problem = run(claudeArgs(token));
+  if (/already exists/i.test(problem ?? '')) problem = run(CLAUDE_REMOVE) ?? run(claudeArgs(token));
+  if (problem) throw new Error(`Claude Code could not add KeyShifter: ${problem}`);
+  say('  Added the keyshifter MCP server to Claude Code for every folder (--scope user).');
 }
 
-function connectCursor(token) {
-  let text = null;
-  try { text = existsSync(CURSOR_FILE) ? readFileSync(CURSOR_FILE, 'utf8') : null; } catch (e) {
-    say(`  Could not read ${tilde(CURSOR_FILE)}: ${e.message}`);
-    return false;
-  }
-  let next;
+/** Puts keyshifter into a settings file, after a copy of the old one. `merge` returns the new text or throws. */
+function connectFile(file, merge, token) {
+  let text, next;
   try {
-    next = mergeCursorConfig(text, token);
+    text = existsSync(file) ? readFileSync(file, 'utf8') : null;
+    next = merge(text, token);
   } catch (e) {
-    say(`  ${tilde(CURSOR_FILE)} could not be read as JSON (${e.message}). Nothing was changed.`);
-    say('  Add this entry yourself, with your token in place of the placeholder:');
-    say(indent(cursorSnippet()));
-    return false;
+    throw new Error(`${tilde(file)} was not changed: ${e.message}. Remove its keyshifter entry or fix the file, then try again.`);
   }
-  const had = text?.trim() ? !!JSON.parse(text).mcpServers?.keyshifter : false; // parses: the merge above succeeded
-  mkdirSync(path.dirname(CURSOR_FILE), { recursive: true });
-  const copy = backup(CURSOR_FILE);
-  writeFileSync(CURSOR_FILE, next, { mode: 0o600 });
-  say(`  ${had ? 'Replaced the keyshifter entry in' : 'Added keyshifter to'} ${tilde(CURSOR_FILE)}. Your other MCP servers are unchanged.`);
+  mkdirSync(path.dirname(file), { recursive: true });
+  const copy = backup(file);
+  writeFileSync(file, next, { mode: 0o600 });
+  chmodSync(file, 0o600); // an older file keeps its own rights, and now it holds a token
+  say(`  Added keyshifter to ${tilde(file)}. The rest of the file is unchanged.`);
   if (copy) say(`  The previous file is saved as ${tilde(copy)}.`);
-  say('  Restart Cursor if KeyShifter does not show up under MCP servers.');
-  return true;
-}
-
-function connectCodex(token) {
-  let text = null;
-  try { text = existsSync(CODEX_FILE) ? readFileSync(CODEX_FILE, 'utf8') : null; } catch (e) {
-    say(`  Could not read ${tilde(CODEX_FILE)}: ${e.message}`);
-    return false;
-  }
-  const next = addCodexBlock(text);
-  if (next === null) {
-    say(`  ${tilde(CODEX_FILE)} already has a keyshifter MCP server. It was left as it is. It should read:`);
-    say(indent(CODEX_BLOCK.trimEnd()));
-  } else {
-    mkdirSync(path.dirname(CODEX_FILE), { recursive: true });
-    const copy = backup(CODEX_FILE);
-    writeFileSync(CODEX_FILE, next, { mode: 0o600 });
-    say(`  Added [mcp_servers.keyshifter] to ${tilde(CODEX_FILE)}. The rest of the file is unchanged.`);
-    if (copy) say(`  The previous file is saved as ${tilde(copy)}.`);
-  }
-  if (process.env.KEYSHIFTER_TOKEN === token) {
-    say('  KEYSHIFTER_TOKEN is already set to this token in your shell.');
-  } else {
-    say('  Codex reads the token from the KEYSHIFTER_TOKEN environment variable. Add this line to your');
-    say('  shell profile (for example ~/.zshrc), with your token in place of the placeholder, then open a new terminal:');
-    say(indent(CODEX_EXPORT));
-  }
-  return true;
 }
 
 const AGENTS = [
-  { name: 'Claude Code', found: () => !!which('claude') || existsSync(path.join(HOME, '.claude.json')), connect: connectClaude },
-  { name: 'Cursor', found: () => existsSync(path.dirname(CURSOR_FILE)), connect: connectCursor },
-  { name: 'Codex', found: () => !!which('codex') || existsSync(path.dirname(CODEX_FILE)), connect: connectCodex },
+  { id: 'claude-code', name: 'Claude Code', found: () => !!claudeProgram(), connect: connectClaude },
+  { id: 'cursor', name: 'Cursor', found: () => existsSync(path.dirname(CURSOR_FILE)), connect: (t) => connectFile(CURSOR_FILE, mergeCursorConfig, t) },
+  { id: 'codex', name: 'Codex', found: () => !!which('codex') || existsSync(path.dirname(CODEX_FILE)), connect: (t) => connectFile(CODEX_FILE, mergeCodexConfig, t) },
 ];
 
 // ---------- Commands ----------
@@ -251,10 +224,24 @@ async function setup() {
   let failed = 0;
   for (const a of picked) {
     say(`\n${a.name}`);
-    if (!a.connect(token)) failed++;
+    try { a.connect(token); } catch (e) { say(`  ${e.message}`); failed++; }
   }
-  say(`\n${failed ? 'Done. Finish the steps printed above for the rest.' : 'Done.'} Connected agents can now call list_key_pools and setup_project_env.`);
+  say(`\n${failed ? 'Finished, but not everything is connected (see above).' : 'Done.'} Connected agents can now call list_key_pools and setup_project_env.`);
   say(`Check the token any time with: ${RUN} doctor`);
+  return 0;
+}
+
+/** One tool, no questions. */
+async function connect([tool, given]) {
+  const agent = AGENTS.find((a) => a.id === tool);
+  if (!agent && tool !== 'usage') throw new Error(`Usage: ${RUN} connect <${AGENTS.map((a) => a.id).join(' | ')} | usage> [token]`);
+  const token = await readToken(given);
+  if (!agent) return usage([], token);
+  if (!agent.found()) throw new Error(`${agent.name} was not found on this computer. Install it and open it once, then try again.`);
+  const check = await checkToken(token);
+  if (!check.ok) throw new Error(check.message);
+  agent.connect(token);
+  say(`\nDone. Open a new chat in ${agent.name} and ask: "Which KeyShifter pools can you use?"`);
   return 0;
 }
 
@@ -293,8 +280,8 @@ async function doctor() {
   if (!check.ok) throw new Error(check.message);
   say(`OK. The token works and this connection offers ${check.tools.length} KeyShifter tools.`);
   if (check.tools.includes('reveal_active_key')) say('Note: revealing raw keys is switched on for this connection.');
-  if (hasCodexEntry(existsSync(CODEX_FILE) ? readFileSync(CODEX_FILE, 'utf8') : '') && !process.env.KEYSHIFTER_TOKEN) {
-    say(`Note: Codex is set up in ${tilde(CODEX_FILE)}, but KEYSHIFTER_TOKEN is not set in this shell, so Codex cannot sign in.`);
+  if (existsSync(CODEX_FILE) && /^\s*bearer_token_env_var\s*=\s*"KEYSHIFTER_TOKEN"/m.test(readFileSync(CODEX_FILE, 'utf8')) && !process.env.KEYSHIFTER_TOKEN) {
+    say(`Note: ${tilde(CODEX_FILE)} takes the token from KEYSHIFTER_TOKEN, which is not set in this shell, so Codex cannot sign in. "${RUN} connect codex" fixes that.`);
   }
   return 0;
 }
@@ -645,7 +632,8 @@ function stopUsage() {
 
 const compact = (n) => new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: 1 }).format(n);
 
-async function usage(args) {
+/** `given`: a token for this computer, so don't ask anything. */
+async function usage(args, given = null) {
   if (args[0] === '--stop') {
     stopUsage();
     say(`Stopped, and the saved token is deleted. To remove the numbers from your Spending page too, revoke the connection at ${DASHBOARD}.`);
@@ -655,8 +643,12 @@ async function usage(args) {
   if (args.length && !background && !extra) throw new Error(`Unknown option "${args[0]}". Use --add <folder>, --stop, or no option.`);
   if (extra && !toolOf(extra)) throw new Error(`${tilde(extra)} has no Claude Code or Codex logs. It should contain a folder named "projects" or "sessions".`);
   let state = readJson(USAGE_FILE);
-  const first = !isToken(state?.token);
-  if (first) {
+  const first = !!given || !isToken(state?.token), old = given && isToken(state?.token) && state.token !== given ? state.token : null;
+  if (given) {
+    await sendUsage(given); // is this the right kind of token?
+    // Logs from long ago may be deleted by now, so what was counted before moves to the new connection.
+    state = state?.v === 2 ? { ...state, token: given, sent: undefined } : newState(given);
+  } else if (first) {
     if (background) return 1;
     needTerminal('usage');
     say('KeyShifter usage\n');
@@ -664,19 +656,27 @@ async function usage(args) {
     say('Spending page. Their log files are read on this computer. Only totals, the limits and a shortened');
     say('account name (like do…@gmail.com) are sent. Your chats, file names and project names are not.\n');
     state = newState(await askToken([`Paste the token you get at ${SPENDING} when you press`, 'Connect this computer. The input is hidden.']));
-    await sendUsage(state.token); // is this the right kind of token?
+    await sendUsage(state.token);
   }
   if (state.v !== 2) state = newState(state.token);
   const fresh = !state.sent; // replaces what an older version sent
 
   try {
     const homes = state.homes = logHomes([...(state.homes ?? []), extra]);
-    const progress = !background && process.stdout.isTTY;
-    if (!background) say('Reading the logs. The first time can take a few minutes...');
-    const { days, activity } = readLogs(state, logSources(homes), {
-      chats: appChats(), onProgress: (part) => progress && process.stdout.write(`\r  ${Math.floor(part * 100)}%  `),
+    const live = process.stdout.isTTY;
+    let percent = -1;
+    if (!background) say('Reading the logs on this computer. The first time can take a few minutes...');
+    const changed = readLogs(state, logSources(homes), {
+      chats: appChats(),
+      onProgress: (part) => {
+        const next = Math.floor(part * 100);
+        if (background || next === percent) return;
+        percent = next;
+        process.stdout.write(live ? `\r  ${percent}%  ` : `${percent}%\n`); // the Mac app reads the lines
+      },
     });
-    if (progress) process.stdout.write('\r        \r');
+    if (live) process.stdout.write('\r        \r');
+    const { days, activity } = fresh ? rows(state) : changed;
     if (days.some((d) => d.tool === 'claude')) state.claude_used = true;
     if (!background || (state.claude_used && Date.now() - (state.claude_asked ?? 0) > CLAUDE_MINUTES * 60_000)) {
       state.claude_asked = Date.now();
@@ -691,6 +691,7 @@ async function usage(args) {
     if (!background || days.length || now !== state.sent) await sendUsage(state.token, { days, activity, accounts, fresh });
     state.sent = now;
     saveUsage(state); // only after sending, so a failed run is made up for by the next one
+    if (old) await sendUsage(old, { fresh: true }).catch(() => {}); // or the same account would count this computer twice
   } catch (e) {
     if (background && e.refused) stopUsage(); // revoked in the dashboard
     throw e;
@@ -704,9 +705,9 @@ async function usage(args) {
   }
   say(`\nSent. See it at ${SPENDING}`);
   if (first) {
-    if (process.platform === 'darwin' && await yes(`\nKeep it up to date in the background, every ${JOB_MINUTES} minutes?`, true)) {
+    if (process.platform === 'darwin' && (given || await yes(`\nKeep it up to date in the background, every ${JOB_MINUTES} minutes?`, true))) {
       if (!startJob()) throw new Error(`macOS did not start the background job. Run "${RUN} usage" again whenever you want to update.`);
-      say(`Done. Stop it any time with: ${RUN} usage --stop`);
+      say(`It updates by itself every ${JOB_MINUTES} minutes. Stop it any time with: ${RUN} usage --stop`);
     } else say(`Run "${RUN} usage" again whenever you want to update.`);
     say(`The token is saved in ${tilde(USAGE_FILE)}, readable only by you. It can report usage and nothing else.`);
   }
@@ -718,6 +719,7 @@ async function main([cmd, ...rest]) {
     case undefined: case 'help': case '--help': case '-h': say(HELP); return 0;
     case '--version': case '-v': case 'version': say(VERSION); return 0;
     case 'setup': return setup();
+    case 'connect': return connect(rest);
     case 'env': return env(rest[0]);
     case 'doctor': return doctor();
     case 'scan': return scan(rest);
