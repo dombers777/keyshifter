@@ -42,7 +42,7 @@ Requires Node.js 18 or later. The CLI has no dependencies.
 | `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
 | `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
 | `scan [dir]` | Finds API keys in plain text in `.env` files, shell history and agent configs, and tells you how to move them into KeyShifter. Read-only. |
-| `usage` | Shows your Claude Code and Codex tokens and plan limits on your Spending page. Sends only totals. |
+| `usage` | Shows what all your Claude Code and Codex accounts used, and how much of each plan is left, on your Spending page. Sends only totals. |
 | `--help`, `--version` | Show help or the version. |
 
 What `setup` does for each agent:
@@ -107,9 +107,9 @@ After the list it prints the next steps: rotate keys from files that are committ
 
 ## See your Claude Code and Codex usage: `usage`
 
-`usage` shows how many tokens Claude Code and Codex use on your computer, what they would cost at API prices, and how much of your plan's limits is used. You see it on the [Spending page](https://keyshifter.app/?utm_source=github&utm_medium=readme#/spending).
+`usage` adds up what all your Claude Code and Codex accounts used on this computer, and shows it on the [Spending page](https://keyshifter.app/?utm_source=github&utm_medium=readme#/spending): tokens from today to lifetime, what they would cost at API prices, your models, your biggest day, and how much of each plan is used.
 
-1. On the Spending page, click **Connect this computer** and copy the token.
+1. On the Spending page, open **Claude Code and Codex**, click **Connect this computer** and copy the token.
 2. Run the command and paste the token:
 
    ```sh
@@ -118,12 +118,13 @@ After the list it prints the next steps: rotate keys from files that are committ
 
 On a Mac it then asks whether to keep the numbers up to date in the background, every 15 minutes. On Windows and Linux, run the command again when you want to update.
 
-- **What it reads:** the log files in `~/.claude/projects` and `~/.codex/sessions`, for this month and the last one. An answer that appears in several files, because a chat was resumed or forked, is counted once.
-- **What it sends:** tokens per day, tool and model, and each limit's name, percentage and reset time. Your chats, file names and project names stay on your computer.
+- **Several accounts:** it looks in every `~/.claude*` and `~/.codex*` folder. Codex notes the account in each chat, and the Claude app for Mac keeps its chats in a folder per account. Other Claude chats count for the account that is signed in when they are first read. If you keep an account in another folder, add it once: `npx github:dombers777/keyshifter usage --add ~/your/folder`.
+- **What it reads:** the token counts in those tools' log files, as far back as they go, and from Claude Code's settings which account is signed in. An answer that appears in several files, because a chat was resumed or forked, is counted once.
+- **What it sends:** tokens per day, account and model, answers per hour, chats per day, each limit's name, percentage and reset time, the plan's name, and a shortened account name like `do…@gmail.com`. Your chats, file names and project names stay on your computer.
 - **How it gets the limits:** Codex writes them to its log. For Claude, it runs Claude Code's own `/usage` report, which doesn't use up your plan. It never reads the login of either tool.
-- **What it stores:** the token and how far it has read, in `~/.keyshifter/usage.json`, readable only by you. This kind of token can only report usage. It can't open any of your keys.
+- **What it stores:** the token, the totals and how far it has read, in `~/.keyshifter/usage.json`, readable only by you. This kind of token can only report usage. It can't open any of your keys.
 - **To stop:** `npx github:dombers777/keyshifter usage --stop` removes the background job and the token. Revoking the connection in the dashboard also deletes the numbers there.
-- **Limits of this:** both log formats are internal to those tools and can change with an update. Codex versions that don't log usage per answer aren't counted.
+- **Limits of this:** both log formats are internal to those tools and can change with an update. Logs that were deleted before the first run can't be counted, and Codex versions that don't log usage per answer aren't either.
 
 ## What happens to a request
 

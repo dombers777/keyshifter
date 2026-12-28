@@ -4,7 +4,7 @@
 // ~/.keyshifter/usage.json.
 
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -13,7 +13,7 @@ import {
   claudeCommand, cleanToken, cursorSnippet, envLines, fileKind, findProvider, hasCodexEntry, isToken, mask,
   mergeCursorConfig, redact, redactKeys, scanText,
 } from '../lib/core.js';
-import { claudeLimits, monthTotals, newState, readLogs } from '../lib/usage.js';
+import { accountId, claudeAccount, claudeLimits, newState, readLogs, totals } from '../lib/usage.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const RUN = 'npx github:dombers777/keyshifter';
@@ -36,9 +36,10 @@ Commands:
                     shell history and agent configs. Prints masked keys and how to move them.
       --no-home     Only scan dir, not your shell history and home folder agent configs
       --json        Print the masked findings as JSON
-  usage             Show your Claude Code and Codex usage and plan limits on your Spending page.
-                    Adds up the token counts in their log files on this computer and sends only
-                    the totals per day and model. Run it again any time to update.
+  usage             Show what your Claude Code and Codex accounts used, and how much of each plan is
+                    left, on your Spending page. Adds up the token counts in their log files on
+                    this computer and sends only totals. Run it again any time to update.
+      --add <dir>   Also count an account that keeps its logs in another folder
       --stop        Stop the background updates and delete the saved token
   --help, -h        Show this help
   --version, -v     Show the version
@@ -510,14 +511,55 @@ const JOB = 'app.keyshifter.usage';
 const JOB_FILE = path.join(HOME, 'Library', 'LaunchAgents', `${JOB}.plist`);
 const JOB_MINUTES = 15;
 const CLAUDE_MINUTES = 30; // asking Claude Code for its limits takes it several seconds of work
-const LOGS = {
-  claude: [path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'projects')],
-  codex: ['sessions', 'archived_sessions'].map((d) => path.join(path.dirname(CODEX_FILE), d)),
-};
 const TOOL_NAMES = { claude: 'Claude Code', codex: 'Codex' };
+const CLAUDE_HOME = path.join(HOME, '.claude');
+const LOG_FOLDERS = { claude: ['projects'], codex: ['sessions', 'archived_sessions'] };
 
-async function sendUsage(token, days, limits) {
-  for (let i = 0; i === 0 || i < days.length; i += 1000) {
+const toolOf = (home) => Object.keys(LOG_FOLDERS).find((t) => LOG_FOLDERS[t].some((d) => existsSync(path.join(home, d))));
+
+/**
+ * The folders where Claude Code and Codex keep their logs. People with several accounts give each its own, such as
+ * ~/.claude-work, so every ~/.claude* and ~/.codex* is looked at. `known` are the ones from before and from --add.
+ */
+function logHomes(known = []) {
+  let near = [];
+  try { near = readdirSync(HOME).filter((n) => /^\.(claude|codex)/.test(n)).map((n) => path.join(HOME, n)); } catch {}
+  const all = [process.env.CLAUDE_CONFIG_DIR, path.dirname(CODEX_FILE), CLAUDE_HOME, ...near, path.join(HOME, '.config', 'claude'), ...known];
+  return [...new Set(all.filter(Boolean).map((d) => path.resolve(d)))].filter(toolOf);
+}
+
+const readJson = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')); } catch { return null; } };
+
+/** Which account is signed in there. This is in Claude Code's settings. Its login is kept elsewhere and never read. */
+const signedIn = (home) => claudeAccount(readJson(path.join(home === CLAUDE_HOME ? HOME : home, '.claude.json'))?.oauthAccount);
+
+function logSources(homes) {
+  const seen = new Set(), out = [];
+  for (const home of homes) {
+    const tool = toolOf(home), account = tool === 'claude' ? signedIn(home) : null;
+    for (const d of LOG_FOLDERS[tool]) {
+      let dir;
+      try { dir = realpathSync(path.join(home, d)); } catch { continue; }
+      if (!seen.has(dir)) out.push({ tool, dir, account }); // accounts can share one folder through a link
+      seen.add(dir);
+    }
+  }
+  return out;
+}
+
+/** The Claude app keeps its chats in a folder per account, so chats from before an account switch are told apart too. */
+function appChats() {
+  const root = path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code-sessions'), out = {};
+  const list = (dir) => { try { return readdirSync(dir); } catch { return []; } };
+  for (const a of list(root)) for (const org of list(path.join(root, a))) for (const f of list(path.join(root, a, org))) {
+    const id = f.endsWith('.json') && readJson(path.join(root, a, org, f))?.cliSessionId;
+    if (id) out[id] = { id: accountId('claude', `${a}/${org}`) };
+  }
+  return out;
+}
+
+async function sendUsage(token, { days = [], activity = [], accounts = [], fresh = false } = {}) {
+  for (let i = 0; i === 0 || i < Math.max(days.length, activity.length); i += 1000) {
     let res;
     try {
       res = await fetch(`${SITE}/api/agent-usage`, {
@@ -525,7 +567,7 @@ async function sendUsage(token, days, limits) {
         redirect: 'error', // a redirect must never carry the token to another host
         signal: AbortSignal.timeout(30_000),
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ days: days.slice(i, i + 1000), limits }),
+        body: JSON.stringify({ days: days.slice(i, i + 1000), activity: activity.slice(i, i + 1000), accounts, fresh: fresh && i === 0 }),
       });
     } catch (e) {
       throw new Error(`Could not reach keyshifter.app (${e?.cause?.code ?? e?.name ?? 'network error'}). Check your internet connection.`);
@@ -551,10 +593,11 @@ function claudeProgram() {
 }
 
 /** Asks Claude Code for its own /usage report. It answers without using the plan, and its login stays with it. */
-function askClaudeLimits() {
+function askClaudeLimits(home) {
   const program = claudeProgram();
   if (!program) return null;
-  const { CLAUDECODE, ...env } = process.env; // so it also answers when this runs inside Claude Code
+  const { CLAUDECODE, CLAUDE_CONFIG_DIR, ...env } = process.env; // so it also answers when this runs inside Claude Code
+  if (home !== CLAUDE_HOME) env.CLAUDE_CONFIG_DIR = home;
   const r = spawnSync(program, [
     '-p', '/usage', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '',
   ], { cwd: tmpdir(), env, encoding: 'utf8', timeout: 90_000, maxBuffer: 16 << 20, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
@@ -608,35 +651,45 @@ async function usage(args) {
     say(`Stopped, and the saved token is deleted. To remove the numbers from your Spending page too, revoke the connection at ${DASHBOARD}.`);
     return 0;
   }
-  const background = args[0] === '--background';
-  if (args.length && !background) throw new Error(`Unknown option "${args[0]}". Use --stop, or no option.`);
-  let state = null;
-  try { state = JSON.parse(readFileSync(USAGE_FILE, 'utf8')); } catch {}
+  const background = args[0] === '--background', extra = args[0] === '--add' && args[1] ? path.resolve(args[1]) : null;
+  if (args.length && !background && !extra) throw new Error(`Unknown option "${args[0]}". Use --add <folder>, --stop, or no option.`);
+  if (extra && !toolOf(extra)) throw new Error(`${tilde(extra)} has no Claude Code or Codex logs. It should contain a folder named "projects" or "sessions".`);
+  let state = readJson(USAGE_FILE);
   const first = !isToken(state?.token);
   if (first) {
     if (background) return 1;
     needTerminal('usage');
     say('KeyShifter usage\n');
-    say('Shows the tokens your Claude Code and Codex use, and how much of your plan is left, on your');
-    say('Spending page. Their log files are read on this computer. Only the totals per day and model and');
-    say('the limits are sent. Your chats, file names and project names are not.\n');
+    say('Shows what your Claude Code and Codex accounts use, and how much of each plan is left, on your');
+    say('Spending page. Their log files are read on this computer. Only totals, the limits and a shortened');
+    say('account name (like do…@gmail.com) are sent. Your chats, file names and project names are not.\n');
     state = newState(await askToken([`Paste the token you get at ${SPENDING} when you press`, 'Connect this computer. The input is hidden.']));
-    await sendUsage(state.token, [], {}); // is this the right kind of token?
+    await sendUsage(state.token); // is this the right kind of token?
   }
+  if (state.v !== 2) state = newState(state.token);
+  const fresh = !state.sent; // replaces what an older version sent
 
   try {
+    const homes = state.homes = logHomes([...(state.homes ?? []), extra]);
+    const progress = !background && process.stdout.isTTY;
     if (!background) say('Reading the logs. The first time can take a few minutes...');
-    const days = readLogs(state, LOGS), before = state.sent_limits ?? '';
+    const { days, activity } = readLogs(state, logSources(homes), {
+      chats: appChats(), onProgress: (part) => progress && process.stdout.write(`\r  ${Math.floor(part * 100)}%  `),
+    });
+    if (progress) process.stdout.write('\r        \r');
     if (days.some((d) => d.tool === 'claude')) state.claude_used = true;
     if (!background || (state.claude_used && Date.now() - (state.claude_asked ?? 0) > CLAUDE_MINUTES * 60_000)) {
       state.claude_asked = Date.now();
       state.claude_used = false;
-      const limits = askClaudeLimits();
-      if (limits) state.limits.claude = limits;
+      for (const home of homes.filter((h) => toolOf(h) === 'claude')) {
+        const id = signedIn(home)?.id, limits = id && askClaudeLimits(home);
+        if (limits && state.accounts[id]) state.accounts[id].limits = limits;
+      }
     }
     // Nothing new: no request.
-    if (!background || days.length || JSON.stringify(state.limits) !== before) await sendUsage(state.token, days, state.limits);
-    state.sent_limits = JSON.stringify(state.limits);
+    const accounts = Object.values(state.accounts), now = JSON.stringify(accounts);
+    if (!background || days.length || now !== state.sent) await sendUsage(state.token, { days, activity, accounts, fresh });
+    state.sent = now;
     saveUsage(state); // only after sending, so a failed run is made up for by the next one
   } catch (e) {
     if (background && e.refused) stopUsage(); // revoked in the dashboard
@@ -644,10 +697,10 @@ async function usage(args) {
   }
   if (background) return 0;
 
-  const totals = monthTotals(state);
-  for (const tool of Object.keys(TOOL_NAMES)) {
-    const limits = state.limits[tool]?.windows.filter((w) => !w.resets_at || w.resets_at > Date.now()).map((w) => `${w.name} ${Math.round(w.percent)}%`).join(', ');
-    say(`  ${TOOL_NAMES[tool].padEnd(12)} ${totals[tool] ? `${compact(totals[tool])} tokens this month` : 'nothing this month'}${limits ? `. Limits used: ${limits}` : ''}`);
+  const used = totals(state);
+  for (const a of Object.values(state.accounts)) {
+    const t = used[a.id], limits = a.limits?.windows.filter((w) => !w.resets_at || w.resets_at > Date.now()).map((w) => `${w.name} ${Math.round(w.percent)}%`).join(', ');
+    say(`  ${[TOOL_NAMES[a.tool], a.name, a.plan].filter(Boolean).join(' · ')}: ${t ? `${compact(t.all)} tokens in total, ${compact(t.month)} this month` : 'nothing yet'}${limits ? `. Limits used: ${limits}` : ''}`);
   }
   say(`\nSent. See it at ${SPENDING}`);
   if (first) {

@@ -3,7 +3,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSy
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { claudeLimits, firstDay, monthTotals, newLines, newState, readLogs } from '../lib/usage.js';
+import { accountId, claudeAccount, claudeLimits, firstDay, newLines, newState, readLogs, totals } from '../lib/usage.js';
 
 const NOW = Date.parse('2026-12-27T12:00:00Z');
 const line = (o) => JSON.stringify(o) + '\n';
@@ -15,62 +15,99 @@ const claude = (id, out, more = {}) => line({
 const codex = (id, more = {}) => line({ type: 'token_usage_record', timestamp: '2026-12-26T10:00:00.000Z', payload: { response_id: id, model: 'gpt-6.3-astra', usage: { input_tokens: 50, cached_input_tokens: 30, cache_write_input_tokens: 0, output_tokens: 7, total_tokens: 57 } }, ...more });
 const limits = (at, used, more = {}) => line({ type: 'event_msg', timestamp: at, payload: { type: 'token_count', rate_limits: { limit_id: 'codex', primary: { used_percent: used, window_minutes: 300, resets_at: 1798380000 }, secondary: { used_percent: 9.5, window_minutes: 10080, resets_at: 1798929188 }, ...more } } });
 
+const meta = (who, more = {}) => line({ type: 'session_meta', timestamp: '2026-12-26T09:00:00Z', payload: { creator_account_id: who, ...more } });
+const hour = (t) => new Date(t).getHours();
+const ME = claudeAccount({ accountUuid: 'u1', organizationUuid: 'o1', emailAddress: 'someone@example.com', organizationType: 'claude_max', organizationRateLimitTier: 'default_claude_max_5x' });
+
 function setup() {
-  const dir = mkdtempSync(path.join(tmpdir(), 'ks-usage-'));
-  const dirs = { claude: [path.join(dir, 'claude')], codex: [path.join(dir, 'codex'), path.join(dir, 'missing')] };
-  mkdirSync(path.join(dirs.claude[0], 'project', 'subagents'), { recursive: true });
-  mkdirSync(dirs.codex[0]);
-  return { dir, dirs, a: path.join(dirs.claude[0], 'project', 'a.jsonl'), c: path.join(dirs.codex[0], 'c.jsonl') };
+  const dir = mkdtempSync(path.join(tmpdir(), 'ks-usage-')), at = (d) => path.join(dir, d);
+  mkdirSync(path.join(at('claude'), 'project', 'subagents'), { recursive: true });
+  mkdirSync(at('codex'));
+  return {
+    dir, a: at('claude/project/a.jsonl'), c: at('codex/c.jsonl'),
+    sources: [{ tool: 'claude', dir: at('claude'), account: ME }, { tool: 'codex', dir: at('codex'), account: null }, { tool: 'codex', dir: at('archived'), account: null }],
+  };
 }
+const again = (state) => JSON.parse(JSON.stringify(state));
 
 test('counts each answer once, and picks up where it stopped', () => {
-  const { dir, dirs, a, c } = setup();
+  const { dir, sources, a, c } = setup();
   try {
     // One answer is logged several times while it grows. The last line isn't finished yet.
     writeFileSync(a, line({ type: 'user', message: 'hi' }) + claude('msg_000000000001', 1) + claude('msg_000000000001', 40) + claude('msg_000000000002', 5).slice(0, 50));
-    writeFileSync(c, codex('resp_0000000000c1') + limits('2026-12-26T10:00:00Z', 20));
-    let state = newState('t');
-    let rows = readLogs(state, dirs, NOW);
-    assert.deepEqual(rows, [
-      { day: '2026-12-27', tool: 'claude', model: 'claude-opus-5-6', input: 130, output: 40, read: 100, write: 20, long: 5 },
-      { day: '2026-12-26', tool: 'codex', model: 'gpt-6.3-astra', input: 50, output: 7, read: 30, write: 0, long: 0 },
-    ]);
-    assert.ok(!JSON.stringify([rows, state]).includes('SECRET'));
-    state = JSON.parse(JSON.stringify(state));
-    assert.deepEqual(readLogs(state, dirs, NOW), []);
+    writeFileSync(c, meta('acc') + codex('resp_0000000000c1') + limits('2026-12-26T10:00:00Z', 20));
+    let state = newState('t'), done = 0;
+    const got = readLogs(state, sources, { now: NOW, onProgress: (p) => { assert.ok(p > done); done = p; } }), other = accountId('codex', 'acc');
+    assert.equal(done, 1);
+    const by = (list) => Object.fromEntries(list.map((r) => [r.account, r]));
+    assert.deepEqual(by(got.days), {
+      [ME.id]: { day: '2026-12-27', account: ME.id, tool: 'claude', model: 'claude-opus-5-6', input: 130, output: 40, read: 100, write: 20, long: 5 },
+      [other]: { day: '2026-12-26', account: other, tool: 'codex', model: 'gpt-6.3-astra', input: 50, output: 7, read: 30, write: 0, long: 0 },
+    });
+    const mine = by(got.activity)[ME.id];
+    assert.deepEqual([mine.answers, mine.chats, mine.hours.length, mine.hours[hour('2026-12-27T10:00:00Z')]], [1, 1, 24, 1]);
+    assert.ok(!JSON.stringify([got, state]).includes('SECRET'));
+    state = again(state);
+    assert.deepEqual(readLogs(state, sources, { now: NOW }), { days: [], activity: [] });
 
     appendFileSync(a, claude('msg_000000000002', 5).slice(50) + claude('msg_000000000002', 6));
     // A resumed chat starts with a copy of the old one. A Codex chat that is archived moves to another folder.
     writeFileSync(path.join(path.dirname(a), 'subagents', 'b.jsonl'), claude('msg_000000000001', 40) + claude('msg_000000000003', 1));
-    renameSync(c, path.join(dirs.codex[0], 'moved.jsonl'));
-    rows = readLogs(state, dirs, NOW);
-    assert.deepEqual(rows, [{ day: '2026-12-27', tool: 'claude', model: 'claude-opus-5-6', input: 390, output: 47, read: 300, write: 60, long: 15 }]);
-    assert.deepEqual(monthTotals(state, NOW), { claude: 437, codex: 57 });
+    mkdirSync(sources[2].dir);
+    renameSync(c, path.join(sources[2].dir, 'c.jsonl'));
+    state.seen = Object.fromEntries(Object.entries(state.seen).map(([m, ids]) => [m, ids.filter((id) => !id.endsWith('c1'))])); // as if it was long ago
+    const next = readLogs(state, sources, { now: NOW });
+    assert.deepEqual(next.days, [{ day: '2026-12-27', account: ME.id, tool: 'claude', model: 'claude-opus-5-6', input: 390, output: 47, read: 300, write: 60, long: 15 }]);
+    assert.deepEqual([next.activity[0].answers, next.activity[0].chats], [3, 1], 'a helper agent is not a chat of its own');
+    assert.deepEqual(totals(state, NOW), { [ME.id]: { all: 437, month: 437 }, [other]: { all: 57, month: 57 } });
   } finally { rmSync(dir, { recursive: true }); }
 });
 
-test('leaves out what is not an answer, not known, or too old', () => {
-  const { dir, dirs, a, c } = setup();
+test('keeps accounts apart', () => {
+  const { dir, sources, a, c } = setup();
   try {
-    writeFileSync(a, claude('msg_1', 1, { timestamp: '2026-10-31T23:00:00Z' }) + claude('msg_2', 1, { type: 'progress' }) + 'not json "usage":{\n' + line({ type: 'assistant', timestamp: '2026-12-01T00:00:00Z', message: { id: 'x', model: '<synthetic>', usage: { input_tokens: 5 } } }));
+    assert.deepEqual([ME.name, ME.plan, ME.id.length], ['so…@example.com', 'Max 5x', 12]);
+    assert.equal(claudeAccount({ emailAddress: 'x@y.z' }), null);
+    assert.deepEqual([claudeAccount({ accountUuid: 'u', emailAddress: 'bob@y.z', organizationType: 'claude_pro' })].map((x) => [x.name, x.plan]), [['b…@y.z', 'Pro']]);
+    writeFileSync(a, claude('msg_1', 1, { sessionId: 'old' }) + claude('msg_2', 1, { sessionId: 'new' }));
+    writeFileSync(c, meta('one') + codex('r1') + limits('2026-12-26T10:00:00Z', 20, { plan_type: 'plus' }));
+    writeFileSync(path.join(path.dirname(c), 'd.jsonl'), meta('two', { thread_source: 'subagent' }) + codex('r2'));
+    const state = newState('t'), { days, activity } = readLogs(state, sources, { now: NOW, chats: { old: { id: 'before' } } });
+    const one = accountId('codex', 'one'), two = accountId('codex', 'two');
+    assert.deepEqual(new Set(days.map((d) => d.account)), new Set(['before', ME.id, one, two]));
+    assert.equal(activity.find((x) => x.account === two).chats, 0);
+    assert.deepEqual(state.accounts[ME.id], ME);
+    assert.equal(state.accounts[one].plan, 'Plus');
+    assert.deepEqual(state.accounts[two], { id: two, tool: 'codex', name: '', plan: '' });
+  } finally { rmSync(dir, { recursive: true }); }
+});
+
+test('takes the whole history of a new folder once, and leaves out what is not an answer', () => {
+  const { dir, sources, a, c } = setup();
+  try {
+    const old = claude('msg_1', 1, { timestamp: '2026-03-31T12:00:00Z' });
+    writeFileSync(a, old + claude('msg_2', 1, { type: 'progress' }) + claude('msg_3', 1, { timestamp: 'nonsense' }) + 'not json "usage":{\n' + line({ type: 'assistant', timestamp: '2026-12-01T12:00:00Z', message: { id: 'x', model: '<synthetic>', usage: { input_tokens: 5 } } }));
     writeFileSync(c, codex('r', { payload: { usage: {} } }) + limits('2026-12-26T10:00:00Z', 1, { limit_id: 'another' }));
     const state = newState('t');
-    assert.deepEqual(readLogs(state, dirs, NOW), []);
-    assert.deepEqual(state.limits, {});
-    assert.equal(firstDay(Date.parse('2027-01-05T00:00:00Z')), '2026-12-01');
-    state.days['2026-10-02 claude x'] = [1, 1, 0, 0, 0]; state.seen['2026-10'] = ['a'];
-    readLogs(state, dirs, NOW);
-    assert.deepEqual([state.days, state.seen], [{}, {}]);
+    assert.deepEqual(readLogs(state, sources, { now: NOW }).days.map((d) => d.day), ['2026-03-31']);
+    assert.deepEqual(state.accounts, { [ME.id]: ME });
+    assert.equal(firstDay(new Date(2027, 0, 5).getTime()), '2026-12-01');
+    // Later, the ids of closed months are gone. A copy of that old chat must not count again.
+    readLogs(state, sources, { now: NOW });
+    assert.deepEqual(state.seen, {});
+    writeFileSync(path.join(path.dirname(a), 'copy.jsonl'), old + claude('msg_4', 1));
+    assert.deepEqual(readLogs(state, sources, { now: NOW }).days.map((d) => d.day), ['2026-12-27']);
+    assert.equal(Object.keys(state.days).length, 2, 'the history stays');
   } finally { rmSync(dir, { recursive: true }); }
 });
 
 test('reads the newest limits of both tools', () => {
-  const { dir, dirs, c } = setup();
+  const { dir, sources, c } = setup();
   try {
     writeFileSync(c, limits('2026-12-26T12:00:00Z', 30) + limits('2026-12-26T11:00:00Z', 20));
     const state = newState('t');
-    readLogs(state, dirs, NOW);
-    assert.deepEqual(state.limits.codex, { read_at: Date.parse('2026-12-26T12:00:00Z'), windows: [
+    readLogs(state, sources, { now: NOW });
+    assert.deepEqual(state.accounts.codex.limits, { read_at: Date.parse('2026-12-26T12:00:00Z'), windows: [
       { name: '5 hours', percent: 30, resets_at: 1798380000000 }, { name: 'Week', percent: 9.5, resets_at: 1798929188000 }] });
   } finally { rmSync(dir, { recursive: true }); }
   const report = line({ type: 'system' }) + line({ type: 'assistant', usage_report: { rate_limits: { limits: [
