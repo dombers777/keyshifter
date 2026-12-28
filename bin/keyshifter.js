@@ -4,7 +4,7 @@
 // ~/.keyshifter/usage.json. The KeyShifter app for Mac runs this same file for its Connect buttons.
 
 import { spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -153,7 +153,7 @@ function which(cmd) {
 function backup(file) {
   if (!existsSync(file)) return null;
   const copy = `${file}.backup-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  copyFileSync(file, copy);
+  writeFileSync(copy, readFileSync(file), { mode: 0o600 }); // a plain copy keeps the old rights, and it may hold a token
   return copy;
 }
 

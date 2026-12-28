@@ -70,7 +70,8 @@ test('connect codex and cursor write the token into their settings, and say no w
   assert.equal((await run(['connect', 'cursor', token('a')])).code, 0);
   assert.equal(JSON.parse(read('.cursor', 'mcp.json')).mcpServers.keyshifter.headers.Authorization, `Bearer ${token('a')}`);
 
-  assert.equal(statSync(path.join(home, '.cursor', 'mcp.json')).mode & 0o777, 0o600);
+  const modes = readdirSync(path.join(home, '.cursor')).map((n) => statSync(path.join(home, '.cursor', n)).mode & 0o777);
+  assert.deepEqual(modes, [0o600, 0o600], 'the file and its backup are readable only by you');
 
   revoked = [token('c')];
   r = await run(['connect', 'cursor', token('c')]);
