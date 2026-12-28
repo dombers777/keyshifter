@@ -107,4 +107,12 @@ test('connect usage needs no answers, and moves the numbers to a new connection'
   assert.deepEqual(sent.map((s) => [s.t.at(-1), s.days.length, s.fresh]), [['b', 0, false], ['b', 1, true], ['a', 0, true]]);
   assert.equal(JSON.parse(read('.keyshifter', 'usage.json')).token, token('b'));
   assert.deepEqual(readdirSync(path.join(home, '.keyshifter')).sort(), process.platform === 'darwin' ? ['cli', 'usage.json'] : ['usage.json']);
+
+  if (process.platform !== 'darwin') return;
+  // The job in the background runs its own copy. An old one must not meet what a newer version saved.
+  const copy = path.join(home, '.keyshifter', 'cli', 'bin', 'keyshifter.js'), now = readFileSync(copy, 'utf8');
+  writeFileSync(copy, 'old');
+  r = await run(['usage']);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(readFileSync(copy, 'utf8'), now);
 });

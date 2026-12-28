@@ -12,7 +12,7 @@ import {
   CLAUDE_REMOVE, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, claudeArgs, cleanToken, envLines, fileKind,
   findProvider, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact, redactKeys, scanText,
 } from '../lib/core.js';
-import { accountId, claudeAccount, claudeLimits, newState, readLogs, rows, totals } from '../lib/usage.js';
+import { accountId, claudeAccount, claudeLimits, newState, readLogs, rows, totals, upgrade } from '../lib/usage.js';
 
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 const RUN = 'npx github:dombers777/keyshifter';
@@ -642,12 +642,13 @@ async function usage(args, given = null) {
   const background = args[0] === '--background', extra = args[0] === '--add' && args[1] ? path.resolve(args[1]) : null;
   if (args.length && !background && !extra) throw new Error(`Unknown option "${args[0]}". Use --add <folder>, --stop, or no option.`);
   if (extra && !toolOf(extra)) throw new Error(`${tilde(extra)} has no Claude Code or Codex logs. It should contain a folder named "projects" or "sessions".`);
-  let state = readJson(USAGE_FILE);
+  const saved = readJson(USAGE_FILE);
+  let state = upgrade(saved) ?? (isToken(saved?.token) ? newState(saved.token) : null);
   const first = !!given || !isToken(state?.token), old = given && isToken(state?.token) && state.token !== given ? state.token : null;
   if (given) {
     await sendUsage(given); // is this the right kind of token?
     // Logs from long ago may be deleted by now, so what was counted before moves to the new connection.
-    state = state?.v === 2 ? { ...state, token: given, sent: undefined } : newState(given);
+    state = state ? { ...state, token: given, sent: undefined } : newState(given);
   } else if (first) {
     if (background) return 1;
     needTerminal('usage');
@@ -658,15 +659,14 @@ async function usage(args, given = null) {
     state = newState(await askToken([`Paste the token you get at ${SPENDING} when you press`, 'Connect this computer. The input is hidden.']));
     await sendUsage(state.token);
   }
-  if (state.v !== 2) state = newState(state.token);
-  const fresh = !state.sent; // replaces what an older version sent
 
+  let unread;
   try {
     const homes = state.homes = logHomes([...(state.homes ?? []), extra]);
     const live = process.stdout.isTTY;
     let percent = -1;
     if (!background) say('Reading the logs on this computer. The first time can take a few minutes...');
-    const changed = readLogs(state, logSources(homes), {
+    const changed = await readLogs(state, logSources(homes), {
       chats: appChats(),
       onProgress: (part) => {
         const next = Math.floor(part * 100);
@@ -676,7 +676,8 @@ async function usage(args, given = null) {
       },
     });
     if (live) process.stdout.write('\r        \r');
-    const { days, activity } = fresh ? rows(state) : changed;
+    unread = changed.unread;
+    const fresh = !state.sent, { days, activity } = fresh ? rows(state) : changed; // replaces what an older version sent
     if (days.some((d) => d.tool === 'claude')) state.claude_used = true;
     if (!background || (state.claude_used && Date.now() - (state.claude_asked ?? 0) > CLAUDE_MINUTES * 60_000)) {
       state.claude_asked = Date.now();
@@ -690,6 +691,8 @@ async function usage(args, given = null) {
     const accounts = Object.values(state.accounts), now = JSON.stringify(accounts);
     if (!background || days.length || now !== state.sent) await sendUsage(state.token, { days, activity, accounts, fresh });
     state.sent = now;
+    // The background job has its own copy of this program. An older one would not understand what is saved here and start over.
+    if (!background && existsSync(JOB_FILE)) startJob();
     saveUsage(state); // only after sending, so a failed run is made up for by the next one
     if (old) await sendUsage(old, { fresh: true }).catch(() => {}); // or the same account would count this computer twice
   } catch (e) {
@@ -703,6 +706,7 @@ async function usage(args, given = null) {
     const t = used[a.id], limits = a.limits?.windows.filter((w) => !w.resets_at || w.resets_at > Date.now()).map((w) => `${w.name} ${Math.round(w.percent)}%`).join(', ');
     say(`  ${[TOOL_NAMES[a.tool], a.name, a.plan].filter(Boolean).join(' · ')}: ${t ? `${compact(t.all)} tokens in total, ${compact(t.month)} this month` : 'nothing yet'}${limits ? `. Limits used: ${limits}` : ''}`);
   }
+  if (unread) say(`\n  ${unread} older Codex chats are compressed and not counted yet. Install Node.js 24 or newer and run this again to add them.`);
   say(`\nSent. See it at ${SPENDING}`);
   if (first) {
     if (process.platform === 'darwin' && (given || await yes(`\nKeep it up to date in the background, every ${JOB_MINUTES} minutes?`, true))) {

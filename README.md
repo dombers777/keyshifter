@@ -123,13 +123,13 @@ After the list it prints the next steps: rotate keys from files that are committ
 
 On a Mac it then keeps the numbers up to date in the background, every 15 minutes. On Windows and Linux, run `npx github:dombers777/keyshifter usage` when you want to update.
 
-- **Several accounts:** it looks in every `~/.claude*` and `~/.codex*` folder. Codex notes the account in each chat, and the Claude app for Mac keeps its chats in a folder per account. Other Claude chats count for the account that is signed in when they are first read. If you keep an account in another folder, add it once: `npx github:dombers777/keyshifter usage --add ~/your/folder`.
+- **Several accounts:** it looks in every `~/.claude*` and `~/.codex*` folder. Codex notes the account in each chat (older versions didn't; with one Codex account here, those chats count as its own), and the Claude app for Mac keeps its chats in a folder per account. Other Claude chats count for the account that is signed in when they are first read. If you keep an account in another folder, add it once: `npx github:dombers777/keyshifter usage --add ~/your/folder`.
 - **What it reads:** the token counts in those tools' log files, as far back as they go, and from Claude Code's settings which account is signed in. An answer that appears in several files, because a chat was resumed or forked, is counted once.
 - **What it sends:** tokens per day, account and model, answers per hour, chats per day, each limit's name, percentage and reset time, the plan's name, and a shortened account name like `do…@gmail.com`. Your chats, file names and project names stay on your computer.
 - **How it gets the limits:** Codex writes them to its log. For Claude, it runs Claude Code's own `/usage` report, which doesn't use up your plan. It never reads the login of either tool.
 - **What it stores:** the token, the totals and how far it has read, in `~/.keyshifter/usage.json`, readable only by you. This kind of token can only report usage. It can't open any of your keys.
 - **To stop:** `npx github:dombers777/keyshifter usage --stop` removes the background job and the token. Revoking the connection in the dashboard also deletes the numbers there.
-- **Limits of this:** both log formats are internal to those tools and can change with an update. Logs that were deleted before the first run can't be counted, and Codex versions that don't log usage per answer aren't either.
+- **Limits of this:** both log formats are internal to those tools and can change with an update. Logs that were deleted before the first run can't be counted. Codex compresses chats you haven't used for a while, and reading those needs Node.js 22.15 or newer. The total can differ a little from the one on your Codex profile, which also counts your other devices.
 
 ## What happens to a request
 
