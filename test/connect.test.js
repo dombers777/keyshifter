@@ -1,7 +1,7 @@
 // The real program against a stand-in for keyshifter.app, with its own home folder and stand-ins for claude and launchctl.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -13,11 +13,11 @@ const token = (c) => `ks_0123456789abcde${c}_${c.repeat(43)}`;
 const root = fileURLToPath(new URL('..', import.meta.url));
 let dir, home, server, sent = [], revoked = [];
 
-/** Runs `keyshifter ...args` without a terminal, with `input` piped in. */
-function run(args, input = '') {
+/** Runs `keyshifter ...args` without a terminal, with `input` piped in, and `first` in front of the PATH. */
+function run(args, input = '', first = path.join(dir, 'bin')) {
   return new Promise((resolve) => {
     const p = spawn(process.execPath, [path.join(dir, 'cli', 'bin', 'keyshifter.js'), ...args], {
-      env: { HOME: home, PATH: `${path.join(dir, 'bin')}:/usr/bin:/bin`, KS_TEST: dir },
+      env: { HOME: home, PATH: `${first}:${path.join(dir, 'bin')}:/usr/bin:/bin`, KS_TEST: dir },
     });
     let out = '', err = '';
     p.stdout.on('data', (d) => { out += d; });
@@ -115,4 +115,27 @@ test('connect usage needs no answers, and moves the numbers to a new connection'
   r = await run(['usage']);
   assert.equal(r.code, 0, r.err);
   assert.equal(readFileSync(copy, 'utf8'), now);
+});
+
+test('a refused token says how to get a new one, and that keeps the numbers', { skip }, async () => {
+  revoked = [token('b')];
+  let r = await run(['usage']);
+  assert.equal(r.code, 1);
+  assert.match(r.err, /To use a new token, open .*#\/spending and press Connect this computer/);
+  sent = [];
+  r = await run(['connect', 'usage', token('a')]);
+  assert.equal(r.code, 0, r.err);
+  assert.equal(sent.at(-1).days.length, 1, 'counted before, and the log is gone');
+});
+
+test('the background job starts Node by its link, which stays when Node is upgraded', { skip: process.platform !== 'darwin' && 'the job is for Macs' }, async () => {
+  for (const folder of ['homebrew', 'fnm_multishells/1_2/bin']) {
+    const first = path.join(dir, folder);
+    mkdirSync(first, { recursive: true });
+    symlinkSync(process.execPath, path.join(first, 'node'));
+    const r = await run(['usage'], '', first);
+    assert.equal(r.code, 0, r.err);
+    const node = folder === 'homebrew' ? path.join(first, 'node') : process.execPath; // fnm makes its link for one terminal window
+    assert.ok(read('Library', 'LaunchAgents', 'app.keyshifter.usage.plist').includes(`<array><string>${node}</string>`), folder);
+  }
 });

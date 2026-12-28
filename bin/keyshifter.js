@@ -569,7 +569,7 @@ async function sendUsage(token, { days = [], activity = [], accounts = [], fresh
     if (res.ok) continue;
     const body = await res.json().catch(() => null);
     const error = new Error(typeof body?.error === 'string' ? redact(body.error, token) : `keyshifter.app answered with HTTP ${res.status}.`);
-    error.refused = res.status === 401 || res.status === 403;
+    error.refused = (res.status === 401 || res.status === 403) && res.status;
     throw error;
   }
 }
@@ -613,7 +613,11 @@ function startJob() {
     for (const f of ['bin', 'lib', 'package.json']) cpSync(path.join(here, f), path.join(USAGE_COPY, f), { recursive: true });
   }
   const xml = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
-  const list = [process.execPath, path.join(USAGE_COPY, 'bin', 'keyshifter.js'), 'usage', '--background'];
+  // The link on the PATH if it leads to this same Node: Homebrew deletes the folder in execPath when it upgrades Node.
+  // Not fnm's link, which is made for one terminal window.
+  const link = which('node');
+  const node = link && !link.includes('fnm_multishells') && realpathSync(link) === process.execPath ? path.resolve(link) : process.execPath;
+  const list = [node, path.join(USAGE_COPY, 'bin', 'keyshifter.js'), 'usage', '--background'];
   mkdirSync(path.dirname(JOB_FILE), { recursive: true });
   writeFileSync(JOB_FILE, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -704,6 +708,7 @@ async function usage(args, given = null) {
     if (old) await sendUsage(old, { fresh: true }).catch(() => {}); // or the same account would count this computer twice
   } catch (e) {
     if (background && e.refused) stopUsage(); // revoked in the dashboard
+    else if (e.refused === 401) e.message += ` To use a new token, open ${SPENDING} and press Connect this computer.`;
     throw e;
   }
   if (background) return 0;
