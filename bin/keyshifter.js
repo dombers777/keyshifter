@@ -365,18 +365,25 @@ function readText(file, max) {
   }
 }
 
-// Set inside git hooks. They point at the hook's repo and give wrong answers for a nested repo in the scanned folder.
-const GIT_ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE)$/.test(k)));
+const GIT_ENV = {
+  // Set inside git hooks. They point at the hook's repo and give wrong answers for a nested repo in the scanned folder.
+  ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE)$/.test(k))),
+  // Never fetch what a partial clone lacks: scan is offline, and the repo's config picks the program that fetches.
+  GIT_NO_LAZY_FETCH: '1',
+  GIT_ALLOW_PROTOCOL: '!', // the same for older versions of git. A word would allow a remote helper of that name, even a repo's alias.
+};
+// A repo's own config must not get to run a program because we looked at it.
+const GIT_SAFE = ['core.fsmonitor=false', 'core.hooksPath=/dev/null', 'fetch.bundleURI=', 'safe.bareRepository=explicit'].flatMap((c) => ['-c', c]);
 
 /** 'committed', 'in-history' (no longer tracked, still in past commits), 'ignored', 'not-ignored', or null outside a repo. */
 function gitStatus(file) {
-  // core.fsmonitor=false: a repo's own config must not get to run a program because we looked at it.
-  const git = (...args) => spawnSync('git', ['-c', 'core.fsmonitor=false', '-C', path.dirname(file), ...args, '--', path.basename(file)],
+  const git = (...args) => spawnSync('git', [...GIT_SAFE, '-C', path.dirname(file), ...args, '--', path.basename(file)],
     { encoding: 'utf8', env: GIT_ENV, timeout: 10_000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
   const tracked = git('ls-files', '--error-unmatch');
   if (tracked.error || tracked.status === null || tracked.status > 1) return null; // no git, timed out, or not a repo
   if (tracked.status === 0) return 'committed';
-  if (git('log', '--all', '-1', '--format=%h').stdout?.trim()) return 'in-history';
+  // Not git log: with log.showSignature it runs the repo's gpg.program.
+  if (git('rev-list', '--all', '-1').stdout?.trim()) return 'in-history';
   return git('check-ignore', '-q').status === 0 ? 'ignored' : 'not-ignored';
 }
 

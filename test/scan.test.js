@@ -2,7 +2,7 @@ import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,8 +75,8 @@ function put(root, rel, text) {
 }
 
 /** Runs the CLI with HOME pointed at a fake home folder, so the real one is never read. */
-function run(args, home = tempDir()) {
-  const env = { ...process.env, HOME: home, USERPROFILE: home };
+function run(args, home = tempDir(), more = {}) {
+  const env = { ...process.env, HOME: home, USERPROFILE: home, ...more };
   for (const k of ['APPDATA', 'XDG_DATA_HOME', 'CODEX_HOME', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[k];
   const r = spawnSync(process.execPath, [CLI, 'scan', ...args], { encoding: 'utf8', env });
   return { code: r.status, out: r.stdout, err: r.stderr };
@@ -301,4 +301,50 @@ test('git status: committed, in history, gitignored, not gitignored', { skip: !h
   assert.ok(text.out.includes('(in git history: rotate these keys)'));
   assert.ok(text.out.includes('Rotate the keys in files marked'));
   assert.ok(text.out.includes('.env.example to .gitignore'));
+});
+
+test('scan never runs a program that the config of a scanned repo names', { skip: !hasGit && 'git is not installed' }, () => {
+  const root = tempDir();
+  const marker = path.join(root, 'marker');
+  const evil = put(root, 'evil.sh', `#!/bin/sh\necho ran >> ${marker}\nexit 1\n`);
+  chmodSync(evil, 0o755);
+  const hostile = (name, config, missingTree) => {
+    const repo = path.join(root, name);
+    put(repo, 'old.env', `A=${KEYS[0].key}\n`);
+    const git = (args, input) => {
+      const r = spawnSync('git', args, { cwd: repo, input, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
+      assert.equal(r.status, 0, r.stderr);
+      return r.stdout.trim();
+    };
+    git(['init', '-q']);
+    git(['add', 'old.env']);
+    const tree = git(['write-tree']);
+    const who = 't <t@example.com> 1700000000 +0000';
+    const signature = 'gpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----';
+    const commit = git(['hash-object', '-t', 'commit', '-w', '--stdin'], `tree ${tree}\nauthor ${who}\ncommitter ${who}\n${signature}\n\nm\n`);
+    git(['update-ref', 'HEAD', commit]);
+    git(['bundle', 'create', '-q', path.join(root, `${name}.bundle`), 'HEAD', '--all']);
+    git(['rm', '-q', '--cached', 'old.env']);
+    if (missingTree) rmSync(path.join(repo, '.git', 'objects', tree.slice(0, 2), tree.slice(2)));
+    chmodSync(put(repo, '.git/hooks/reference-transaction', `#!/bin/sh\nexec ${evil}\n`), 0o755);
+    for (const [k, v] of Object.entries(config)) git(['config', k, v]);
+  };
+  const partial = {
+    'core.repositoryformatversion': '1', 'extensions.partialClone': 'origin', 'remote.origin.promisor': 'true',
+    'remote.origin.url': root, 'remote.origin.uploadpack': evil,
+  };
+  hostile('signed', { 'log.showSignature': 'true', 'gpg.program': evil, 'core.fsmonitor': evil });
+  hostile('partial', partial, true);
+  hostile('bundle', { ...partial, 'fetch.bundleURI': path.join(root, 'bundle.bundle') }, true);
+  hostile('alias', { ...partial, 'remote.origin.url': 'none::x', 'alias.remote-none': `!${evil}` }, true);
+  // A git that does not know GIT_NO_LAZY_FETCH yet, as versions before 2.45 do not.
+  const oldGit = path.dirname(put(tempDir(), 'git', `#!/bin/sh\nunset GIT_NO_LAZY_FETCH\nPATH="\${PATH#*:}" exec git "$@"\n`));
+  chmodSync(path.join(oldGit, 'git'), 0o755);
+
+  for (const PATH of [process.env.PATH, `${oldGit}:${process.env.PATH}`]) {
+    const r = run([root, '--no-home', '--json'], tempDir(), { PATH });
+    assert.equal(r.code, 1, r.err);
+    assert.equal(JSON.parse(r.out).findings.length, 4);
+    assert.ok(!existsSync(marker), 'a program ran');
+  }
 });
