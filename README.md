@@ -42,6 +42,7 @@ Requires Node.js 18 or later. The CLI has no dependencies.
 | --- | --- |
 | `setup` | Asks for your token (hidden input), checks it, and connects Claude Code, Cursor and Codex. |
 | `connect <tool> [token]` | The same for one tool and without questions: `claude-code`, `codex`, `cursor`, or `usage` (see below). It asks for the token if you leave it out. |
+| `connect fallback [token]` | Your own key for when a Claude or ChatGPT plan is used up. Saves the token and shows the line to start with. See below. |
 | `run -- <command>` | Starts a program with your keys, without a `.env` file. See below. |
 | `env [provider]` | Prints the `.env` lines that send a provider's SDK through the KeyShifter proxy. |
 | `doctor` | Checks a token against keyshifter.app and tells you whether it works. Reads `KEYSHIFTER_TOKEN` if set. |
@@ -119,10 +120,35 @@ npx github:dombers777/keyshifter run -- npm run dev
 
 Your program gets a KeyShifter token and the address of each pool as environment variables, such as `OPENAI_API_KEY` and `OPENAI_BASE_URL`, for this run only. Nothing is written to disk, and your real keys stay in KeyShifter.
 
-- **Which token:** the one in `KEYSHIFTER_TOKEN`, or the one `setup` or `connect` saved for Claude Code, Codex or Cursor. The program can use every pool of that connection.
+- **Which token:** the one in `KEYSHIFTER_TOKEN`, or the one `setup` or `connect` saved for Claude Code, Codex or Cursor. For Claude Code or Codex with `--pool`, the one from [`connect fallback`](#go-on-when-your-plan-is-used-up-connect-fallback) comes first. The program can use every pool of that connection.
 - **Only one pool:** `run --pool openai -- npm run dev`.
-- **Claude Code and Codex:** `run -- claude` leaves out the Anthropic pool and `run -- codex` the OpenAI pool, because those variables would replace your own sign-in. Name the pool with `--pool` if you want that.
+- **Claude Code and Codex:** `run -- claude` leaves out the Anthropic pool and `run -- codex` the OpenAI pool, because those variables would replace your own sign-in. Name the pool with `--pool` if you want that: `run --pool anthropic -- claude`.
 - Some tools ignore the address variable and send the token straight to the provider, which refuses it. Set the pool's address in the code for those.
+
+## Go on when your plan is used up: `connect fallback`
+
+When your Claude or ChatGPT plan is used up, one line starts Claude Code or Codex on your own API key, at API prices.
+
+1. On the Spending page, under **Plans**, switch on **Go on with your own key** and choose a daily limit. The dashboard makes a connection of its own for this.
+2. Paste the line it gives you into your terminal. It saves the token:
+
+   ```sh
+   npx -y github:dombers777/keyshifter connect fallback ks_…
+   ```
+
+3. When a plan is used up, quit the program and start it on your key, in the same folder:
+
+   ```sh
+   npx github:dombers777/keyshifter run --pool anthropic -- claude --continue
+   npx github:dombers777/keyshifter run --pool openai -- codex
+   ```
+
+`--continue` opens the last chat of that folder again. To return to your plan, start the program the way you always do.
+
+- **What it changes:** nothing in the settings of Claude Code or Codex. The token is in `~/.keyshifter/fallback`, readable only by you.
+- **Your plan's login:** `run` never reads it. Claude Code can send its own login to another address, for example when it is started from inside the Claude app. So `run` starts it with the KeyShifter token only, and refuses if Claude Code's settings name another key or address.
+- **Where it works:** in the terminal, not in the Claude and Codex apps.
+- **To stop:** `npx github:dombers777/keyshifter connect fallback --stop` deletes the token. You can also revoke the connection in the dashboard.
 
 ## See your Claude Code and Codex usage: `usage`
 
@@ -181,7 +207,7 @@ More detail: [How KeyShifter protects your API keys](https://keyshifter.app/secu
 What this CLI does with your token:
 
 - It sends the token only to `https://keyshifter.app`, and refuses redirects.
-- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files). `run` passes it to the program you start, as environment variables. `usage` saves its own token, which can't open any keys, in `~/.keyshifter/usage.json`.
+- It writes the token only into the agent configs you pick during setup (and their backups, which are copies of those files). `run` passes it to the program you start, as environment variables. `usage` saves its own token, which can't open any keys, in `~/.keyshifter/usage.json`. `connect fallback` saves its own token in `~/.keyshifter/fallback`.
 - It never prints the full token. It shows the short form `ks_123456…`, like the dashboard does.
 - It has no telemetry and makes no other network calls. `usage` sends only the totals described above.
 
@@ -241,19 +267,17 @@ Revoke it on the Connections page. It stops working immediately. Your provider k
 
 ### Can Claude Code itself run on my Anthropic keys, with failover?
 
-Yes. Point Claude Code at your Anthropic pool:
+Yes, from the terminal:
 
 ```sh
-export ANTHROPIC_BASE_URL=https://keyshifter.app/p/anthropic
-export ANTHROPIC_AUTH_TOKEN=<your KeyShifter token>
-claude
+npx github:dombers777/keyshifter run --pool anthropic -- claude
 ```
 
-When one Anthropic key hits a limit, Claude Code keeps going on the next.
+When one Anthropic key hits a limit, Claude Code keeps going on the next. Don't set `ANTHROPIC_BASE_URL` to KeyShifter in your shell profile or Claude Code's settings instead: the Claude app uses the address from there but not the token, so it could send your plan's login to it.
 
 ### Can Codex run on my OpenAI keys?
 
-Yes. Add this to `~/.codex/config.toml`. It uses the same `KEYSHIFTER_TOKEN`:
+Yes: `npx github:dombers777/keyshifter run --pool openai -- codex` for one run. To use them always, add this to `~/.codex/config.toml` and set `KEYSHIFTER_TOKEN` to your token:
 
 ```toml
 model_provider = "keyshifter"

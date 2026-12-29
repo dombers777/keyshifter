@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // KeyShifter CLI: connect coding agents to https://keyshifter.app. No dependencies, no telemetry.
 // The token is only ever sent to keyshifter.app and only written to the agent configs the user picks, or by "usage" to
-// ~/.keyshifter/usage.json. The KeyShifter app for Mac runs this same file for its Connect buttons.
+// ~/.keyshifter/usage.json, or by "connect fallback" to ~/.keyshifter/fallback. The KeyShifter app for Mac runs this same
+// file for its Connect buttons.
 
 import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -9,8 +10,8 @@ import { constants, homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  CLAUDE_REMOVE, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, claudeArgs, cleanToken, envLines, fileKind,
-  findProvider, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact, redactKeys, runEnv, savedToken, scanText,
+  CLAUDE_REMOVE, DASHBOARD, KEYS_PAGE, MCP_URL, PROVIDERS, SITE, SKIP_DIRS, claudeArgs, cleanToken, codexArgs, envLines, fileKind,
+  OWN_LOGIN, anthropicEnv, findProvider, isToken, mask, mergeCodexConfig, mergeCursorConfig, otherSignIn, redact, redactKeys, runEnv, savedToken, scanText,
 } from '../lib/core.js';
 import { accountId, claudeAccount, claudeLimits, newState, readLogs, rows, totals, upgrade } from '../lib/usage.js';
 
@@ -31,6 +32,9 @@ Commands:
   connect <tool> [token]
                     The same for one tool and without questions: claude-code, codex, cursor, or usage
                     (the usage command below, kept up to date). The dashboard gives you this line.
+  connect fallback [token]
+                    Your own key for when a plan is used up. Saves the token, and shows how to go on with
+                    Claude Code or Codex. --stop instead of the token deletes it again
   run -- <command>  Start a program with your keys, without a .env file. It gets a KeyShifter token and
                     each pool's address as environment variables, for this run only.
       --pool <name> Only this pool. Can be repeated
@@ -243,8 +247,9 @@ async function setup() {
 
 /** One tool, no questions. */
 async function connect([tool, given]) {
+  if (tool === 'fallback') return connectFallback(given);
   const agent = AGENTS.find((a) => a.id === tool);
-  if (!agent && tool !== 'usage') throw new Error(`Usage: ${RUN} connect <${AGENTS.map((a) => a.id).join(' | ')} | usage> [token]`);
+  if (!agent && tool !== 'usage') throw new Error(`Usage: ${RUN} connect <${AGENTS.map((a) => a.id).join(' | ')} | usage | fallback> [token]`);
   const token = await readToken(given);
   if (!agent) return usage([], token);
   if (!agent.found()) throw new Error(`${agent.name} was not found on this computer. Install it and open it once, then try again.`);
@@ -296,6 +301,36 @@ async function doctor() {
   return 0;
 }
 
+async function listPools(token) {
+  const answer = await mcp(token, 'tools/call', { name: 'list_key_pools', arguments: {} });
+  if (!answer.ok) throw new Error(answer.message);
+  let pools;
+  try { ({ pools } = JSON.parse(answer.result.content[0].text)); } catch {}
+  if (!Array.isArray(pools)) throw new Error(UNKNOWN_ANSWER);
+  return pools;
+}
+
+/** Saves the token that run uses for Claude Code and Codex. Changes nothing in their settings. */
+async function connectFallback(given) {
+  if (given === '--stop') {
+    say(existsSync(FALLBACK_FILE) ? `The token is deleted. You can revoke the connection at ${DASHBOARD}.` : 'There was no token.');
+    rmSync(FALLBACK_FILE, { force: true });
+    return 0;
+  }
+  const token = await readToken(given), pools = await listPools(token);
+  const start = Object.entries(OWN_LOGIN).flatMap(([program, key]) => {
+    const pool = pools.find((p) => p.env?.key === key);
+    return pool ? [`  ${RUN} run --pool ${pool.pool} -- ${program}${program === 'claude' ? ' --continue' : ''}`] : [];
+  });
+  if (!start.length) throw new Error(`This connection can't use an Anthropic or OpenAI key. Give it one at ${DASHBOARD}.`);
+  mkdirSync(path.dirname(FALLBACK_FILE), { recursive: true, mode: 0o700 });
+  rmSync(FALLBACK_FILE, { force: true }); // so the file is new, and only you can read it
+  writeFileSync(FALLBACK_FILE, token, { mode: 0o600 });
+  say(`Done. When a plan is used up, quit the program and start it on your own key, in the same folder:\n${start.join('\n')}`);
+  say('To return to the plan, start it the way you always do.');
+  return 0;
+}
+
 // ---------- run ----------
 async function run(args) {
   const only = [];
@@ -305,23 +340,28 @@ async function run(args) {
   if (!program || program.startsWith('--')) throw new Error(`Usage: ${RUN} run [--pool <name>] -- <command>\nExample: ${RUN} run -- npm run dev`);
 
   const read = (file, toml) => (existsSync(file) ? savedToken(readFileSync(file, 'utf8'), toml) : null);
-  const token = cleanToken(process.env.KEYSHIFTER_TOKEN) || read(path.join(HOME, '.claude.json')) || read(CODEX_FILE, true) || read(CURSOR_FILE);
+  const name = path.basename(program).replace(/\.\w+$/, '');
+  const fallback = only.length && name in OWN_LOGIN && existsSync(FALLBACK_FILE) ? readFileSync(FALLBACK_FILE, 'utf8') : null;
+  const token = cleanToken(process.env.KEYSHIFTER_TOKEN) || fallback || read(path.join(HOME, '.claude.json')) || read(CODEX_FILE, true) || read(CURSOR_FILE);
   if (!token) throw new Error(`No KeyShifter token on this computer yet. Connect Claude Code, Codex or Cursor at ${DASHBOARD}, or set KEYSHIFTER_TOKEN.`);
   if (!isToken(token)) throw new Error('KEYSHIFTER_TOKEN is set, but it does not look like a KeyShifter token (ks_…).');
 
-  const answer = await mcp(token, 'tools/call', { name: 'list_key_pools', arguments: {} });
-  if (!answer.ok) throw new Error(answer.message);
-  let pools;
-  try { ({ pools } = JSON.parse(answer.result.content[0].text)); } catch {}
-  if (!Array.isArray(pools)) throw new Error(UNKNOWN_ANSWER);
-  const { vars, names, left } = runEnv(pools, token, path.basename(program).replace(/\.\w+$/, ''), only);
+  const pools = await listPools(token);
+  const { vars, names, left } = runEnv(pools, token, name, only);
   if (!names.length && !left.length) throw new Error(`This connection can't use any pools yet. Give it one at ${DASHBOARD}.`);
   // To stderr, so the program's own output stays clean.
   if (names.length) process.stderr.write(`KeyShifter: ${names.join(', ')} ready for ${program}.\n`);
   for (const p of left) process.stderr.write(`KeyShifter: ${program} keeps its own login. To pay with your ${p.name} keys instead, add --pool ${p.pool}\n`);
 
+  if (name === 'codex') rest.unshift(...codexArgs(vars));
+  if (name === 'claude' && vars.ANTHROPIC_BASE_URL) {
+    for (const file of [path.join(process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude'), 'settings.json'), ...['settings.json', 'settings.local.json'].map((f) => path.resolve('.claude', f))]) {
+      const other = existsSync(file) && otherSignIn(readFileSync(file, 'utf8'));
+      if (other) throw new Error(`${tilde(file)} sets "${other}", and Claude Code would use that with this address. Remove it there first.`);
+    }
+  }
   const windows = process.platform === 'win32'; // npm and npx are .cmd files there, which only a shell can start
-  const child = spawn(program, windows ? rest.map((a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a)) : rest, { stdio: 'inherit', shell: windows, env: { ...process.env, ...vars } });
+  const child = spawn(program, windows ? rest.map((a) => (/[\s"&|<>^]/.test(a) ? `"${a.replace(/"/g, '""')}"` : a)) : rest, { stdio: 'inherit', shell: windows, env: anthropicEnv(process.env, vars, name) });
   process.on('SIGINT', () => {}); // Ctrl-C reaches the program directly, and it decides when to stop
   for (const s of ['SIGTERM', 'SIGHUP']) process.on(s, () => child.kill(s));
   return new Promise((resolve, reject) => {
@@ -542,6 +582,7 @@ function scan(args) {
 
 // ---------- usage ----------
 const USAGE_DIR = path.join(HOME, '.keyshifter');
+const FALLBACK_FILE = path.join(USAGE_DIR, 'fallback'); // the token for when a plan is used up
 const USAGE_FILE = path.join(USAGE_DIR, 'usage.json'); // the token and how far the logs were read
 const USAGE_COPY = path.join(USAGE_DIR, 'cli'); // what the background job runs, because npx may delete its own copy
 const SPENDING = `${SITE}/#/spending`;
@@ -634,7 +675,9 @@ function claudeProgram() {
 function askClaudeLimits(home) {
   const program = claudeProgram();
   if (!program) return null;
-  const { CLAUDECODE, CLAUDE_CONFIG_DIR, ...env } = process.env; // so it also answers when this runs inside Claude Code
+  // So it also answers when this runs inside Claude Code, and only ever sends the plan's login to Anthropic: in a chat that
+  // was started with run, the address in the environment is ours.
+  const { CLAUDECODE, CLAUDE_CONFIG_DIR, ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN, ANTHROPIC_API_KEY, ...env } = process.env;
   if (home !== CLAUDE_HOME) env.CLAUDE_CONFIG_DIR = home;
   const r = spawnSync(program, [
     '-p', '/usage', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '',

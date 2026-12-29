@@ -1,6 +1,6 @@
 {
   "name": "keyshifter",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Connect Claude Code, Cursor and Codex to KeyShifter, the encrypted API key vault with automatic rate limit failover.",
   "type": "module",
   "bin": {

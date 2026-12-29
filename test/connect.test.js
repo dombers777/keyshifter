@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 const skip = process.platform === 'win32' && 'the stand-ins are shell scripts';
 const token = (c) => `ks_0123456789abcde${c}_${c.repeat(43)}`;
 const root = fileURLToPath(new URL('..', import.meta.url));
-let dir, home, server, sent = [], revoked = [];
+let dir, home, server, sent = [], revoked = [], anthropic = false;
 
 /** Runs `keyshifter ...args` without a terminal, with `input` piped in, and `first` in front of the PATH. */
 function run(args, input = '', first = path.join(dir, 'bin')) {
@@ -40,6 +40,7 @@ before(async () => {
       if (ok && req.url === '/api/agent-usage') sent.push({ t, ...JSON.parse(body) });
       res.writeHead(ok ? 200 : 401, { 'content-type': 'application/json' });
       const pools = [{ pool: 'openai', name: 'OpenAI', proxy_base_url: `http://${req.headers.host}/p/openai/v1`, env: { key: 'OPENAI_API_KEY', base_url: 'OPENAI_BASE_URL' } }];
+      if (anthropic) pools.push({ pool: 'claude', name: 'Anthropic', proxy_base_url: `http://${req.headers.host}/p/claude`, env: { key: 'ANTHROPIC_API_KEY', base_url: 'ANTHROPIC_BASE_URL' } });
       const call = ok && req.url === '/mcp' && JSON.parse(body).method === 'tools/call';
       res.end(JSON.stringify(call ? { result: { content: [{ type: 'text', text: JSON.stringify({ pools }) }] } }
         : ok ? { ok: true, result: { tools: [{ name: 'list_key_pools' }] } } : { error: 'no' }));
@@ -54,7 +55,8 @@ before(async () => {
   const program = (name, text) => { writeFileSync(path.join(dir, 'bin', name), `#!/bin/sh\n${text}\n`); chmodSync(path.join(dir, 'bin', name), 0o755); };
   program('launchctl', 'echo "$@" >> "$KS_TEST/launchctl"');
   // Like the real one: refuses to add a server twice.
-  program('claude', 'echo "$@" >> "$KS_TEST/claude"\ncase "$2" in\n  add) [ -f "$KS_TEST/added" ] && { echo "MCP server keyshifter already exists" >&2; exit 1; }; touch "$KS_TEST/added";;\n  remove) rm "$KS_TEST/added";;\nesac');
+  program('claude', 'echo "$@" >> "$KS_TEST/claude"\ncase "$2$1" in\n  addmcp) [ -f "$KS_TEST/added" ] && { echo "MCP server keyshifter already exists" >&2; exit 1; }; touch "$KS_TEST/added";;\n  removemcp) rm "$KS_TEST/added";;\n  --continue) env | grep -E "^(ANTHROPIC|CLAUDE)" | sort;;\nesac');
+  program('codex', 'printf "%s\\n" "$OPENAI_API_KEY" "$@"');
 });
 after(() => { server?.close(); if (dir) rmSync(dir, { recursive: true, force: true }); });
 
@@ -156,4 +158,35 @@ test('run starts a program with the pools of the connected tool, and ends the wa
   assert.match((await run(['run', '--', 'no-such-program'])).err, /was not found/);
   assert.match((await run(['run'])).err, /Usage: /);
   assert.equal((await run(['run', '--', 'sh', '-c', 'kill -TERM $$'])).code, 143);
+});
+
+test('connect fallback saves a token of its own, and run uses it for Claude Code and Codex on your key', { skip }, async () => {
+  const file = path.join(home, '.keyshifter', 'fallback'), at = `http://127.0.0.1:${server.address().port}`, saved = /ks_[\w-]{60}/.exec(read('.codex', 'config.toml'))[0];
+  const codex = (key) => [key, '-c', 'model_provider=keyshifter', '-c', 'model_providers.keyshifter.name=KeyShifter', '-c', `model_providers.keyshifter.base_url=${at}/p/openai/v1`,
+    '-c', 'model_providers.keyshifter.env_key=OPENAI_API_KEY', '-c', 'model_providers.keyshifter.wire_api=responses', 'resume'];
+  const start = async (...a) => (await run(['run', ...a])).out.trim().split('\n');
+  assert.deepEqual(await start('--pool', 'openai', '--', 'codex', 'resume'), codex(saved), 'without one, the token of a connected tool');
+  assert.deepEqual(await start('--', 'codex', 'resume'), ['resume'], 'without --pool it keeps its own login');
+
+  anthropic = true;
+  let r = await run(['connect', 'fallback'], `${token('d')}\n`); // piped in, like the Mac app does
+  assert.equal(r.code, 0, r.err);
+  assert.ok(r.out.includes('run --pool claude -- claude --continue') && r.out.includes('run --pool openai -- codex') && !(r.out + r.err).includes(token('d')));
+  assert.equal(read('.keyshifter', 'fallback'), token('d'));
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  assert.deepEqual(await start('--pool', 'openai', '--', 'codex', 'resume'), codex(token('d')));
+  assert.deepEqual(await start('--pool', 'claude', '--', 'claude', '--continue'), [`ANTHROPIC_AUTH_TOKEN=${token('d')}`, `ANTHROPIC_BASE_URL=${at}/p/claude`]);
+  assert.equal((await start('--', 'sh', '-c', 'echo $OPENAI_API_KEY'))[0], saved, 'other programs keep using the connected tool');
+
+  mkdirSync(path.join(home, '.claude'), { recursive: true });
+  writeFileSync(path.join(home, '.claude', 'settings.json'), '{"apiKeyHelper":"mine"}');
+  assert.match((await run(['run', '--pool', 'claude', '--', 'claude', '--continue'])).err, /settings\.json sets "apiKeyHelper"/);
+  rmSync(path.join(home, '.claude', 'settings.json'));
+
+  revoked = [token('d')];
+  assert.match((await run(['run', '--pool', 'claude', '--', 'claude'])).err, /may have been revoked/);
+  revoked = [];
+  assert.match((await run(['connect', 'fallback', '--stop'])).out, /deleted/);
+  assert.ok(!existsSync(file));
+  assert.match((await run(['connect', 'fallback', '--stop'])).out, /no token/);
 });

@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  MCP_URL, cleanToken, envLines, findProvider, hasCodexEntry, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact,
-  runEnv, savedToken,
+  MCP_URL, anthropicEnv, cleanToken, envLines, findProvider, hasCodexEntry, isToken, mask, mergeCodexConfig, mergeCursorConfig, redact,
+  otherSignIn, runEnv, savedToken,
 } from '../lib/core.js';
 
 const TOKEN = `ks_0123456789abcdef_${'A'.repeat(40)}b-_`;
@@ -108,4 +108,17 @@ test('runEnv sets the first pool of each service, keeps logins alone and never s
   assert.deepEqual(env('claude', ['ant']).names, ['ant']);
   assert.equal(env('npm', ['two']).vars.OPENAI_API_URL, 'https://keyshifter.app/p/two');
   assert.throws(() => env('npm', ['nope']), /no pool "nope"/);
+});
+
+test('nothing makes Claude Code send another sign-in to our address', () => {
+  const ours = { ANTHROPIC_API_KEY: 'T', ANTHROPIC_BASE_URL: 'https://keyshifter.app/p/ant' };
+  const around = { PATH: '/bin', ANTHROPIC_MODEL: 'opus', CLAUDE_CONFIG_DIR: '/c', CLAUDECODE: '1', CLAUDE_CODE_ENTRYPOINT: 'claude-desktop', CLAUDE_CODE_OAUTH_TOKEN: 'login', CLAUDE_CODE_USE_BEDROCK: '1', ANTHROPIC_API_KEY: 'k', ANTHROPIC_AUTH_TOKEN: 'k', ANTHROPIC_CUSTOM_HEADERS: 'x-api-key: k' };
+  const left = { PATH: '/bin', ANTHROPIC_MODEL: 'opus', CLAUDE_CONFIG_DIR: '/c', ANTHROPIC_BASE_URL: ours.ANTHROPIC_BASE_URL, ANTHROPIC_AUTH_TOKEN: 'T' };
+  assert.deepEqual(anthropicEnv(around, ours, 'claude'), left);
+  assert.deepEqual(anthropicEnv(around, ours, 'npx'), { ...left, ANTHROPIC_API_KEY: 'T' });
+  assert.deepEqual(anthropicEnv(around, { OPENAI_API_KEY: 'T' }, 'claude'), { ...around, OPENAI_API_KEY: 'T' }, 'it keeps its login when it does not get our address');
+  assert.equal(otherSignIn('{"env":{"ANTHROPIC_BASE_URL":"https://gateway.example"}}'), 'ANTHROPIC_BASE_URL');
+  assert.equal(otherSignIn('{"env":{"CLAUDE_CODE_USE_VERTEX":"1"}}'), 'CLAUDE_CODE_USE_VERTEX');
+  assert.equal(otherSignIn('{"apiKeyHelper":"x"}'), 'apiKeyHelper');
+  for (const fine of ['{"env":{"ANTHROPIC_MODEL":"opus"},"model":"x"}', '{}', 'null', 'not json']) assert.equal(otherSignIn(fine), null);
 });
