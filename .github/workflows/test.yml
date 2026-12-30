@@ -13,13 +13,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
         node: [20, 22]
-        exclude:
-          # GitHub often has no free Mac for a second job, and then the whole run fails
-          - os: macos-latest
-            node: 20
-    runs-on: ${{ matrix.os }}
+    # No macOS here: GitHub often has no free Mac, and then the whole run fails. Run npm test on a Mac before a release.
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
